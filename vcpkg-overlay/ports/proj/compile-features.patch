@@ -1,0 +1,14 @@
+Backport https://github.com/OSGeo/PROJ/pull/4863 to avoid exporting C/C++ standard requirements to consumers.
+
+diff --git a/src/lib_proj.cmake b/src/lib_proj.cmake
+--- a/src/lib_proj.cmake
++++ b/src/lib_proj.cmake
+@@ -393,7 +393,7 @@ add_library(proj
+ add_library(PROJ::proj ALIAS proj)
+ 
+ target_compile_features(proj
+-  PUBLIC
++  PRIVATE
+     c_std_${CMAKE_C_STANDARD}
+     cxx_std_${CMAKE_CXX_STANDARD}
+ )

@@ -2,11 +2,12 @@ vcpkg_from_github(
     OUT_SOURCE_PATH SOURCE_PATH
     REPO OSGeo/PROJ
     REF "${VERSION}"
-    SHA512 8d3dc8c65b9b0d5239c408d8c3634bcdcbdab2d365956d46633ca0ccdcea8d80a434cc71b65bf702e6cf697c33509cf51b441eb6f11220d3e5beec9d39e0ea2a
+    SHA512 8dc3709cbc30f028a50ed9cc80a7236854c007ea2d93f6d8d49e9528d76c9ec744e2da78022375f1fac328acd8959e0b6bac30d2a18cadd44abf4bce150a5bf6
     HEAD_REF master
     PATCHES
-        fix-proj4-targets-cmake.patch
+        pkgconfig.diff
         remove_toolset_restriction.patch
+        compile-features.patch
         sqlite.diff
 )
 
@@ -32,7 +33,7 @@ vcpkg_cmake_configure(
     SOURCE_PATH "${SOURCE_PATH}"
     OPTIONS
         ${FEATURE_OPTIONS}
-        -DNLOHMANN_JSON=external
+        -DNLOHMANN_JSON_ORIGIN=external
         -DBUILD_TESTING=OFF
         -DBUILD_EXAMPLES=OFF
         "-DEXE_SQLITE3=${EXE_SQLITE3}"
@@ -69,9 +70,6 @@ file(REMOVE_RECURSE
 vcpkg_copy_pdbs()
 
 vcpkg_fixup_pkgconfig()
-if(NOT DEFINED VCPKG_BUILD_TYPE AND VCPKG_TARGET_IS_WINDOWS AND NOT VCPKG_TARGET_IS_MINGW)
-    vcpkg_replace_string("${CURRENT_PACKAGES_DIR}/debug/lib/pkgconfig/proj.pc" " -lproj" " -lproj_d")
-endif()
 
 file(INSTALL "${CMAKE_CURRENT_LIST_DIR}/usage" DESTINATION "${CURRENT_PACKAGES_DIR}/share/${PORT}")
 vcpkg_install_copyright(FILE_LIST "${SOURCE_PATH}/COPYING")

@@ -1,0 +1,3 @@
+# Keep PROJ patch syntax intact on Windows checkouts.
+ports/proj/*.diff text eol=lf
+ports/proj/*.patch text eol=lf

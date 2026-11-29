@@ -1,24 +1,23 @@
+Use vcpkg's SQLite target consistently in the build and the installed config.
+The FindSQLite3 target name differs across CMake versions, and the pinned
+vcpkg wrapper only adds transitive dependencies to SQLite::SQLite3.
+
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 5c9de0f..d43fe91 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -214,12 +214,12 @@ if(DEFINED SQLITE3_LIBRARY)
+@@ -244,10 +244,7 @@ if(DEFINED SQLITE3_LIBRARY)
    set(SQLite3_LIBRARY ${SQLITE3_LIBRARY})
  endif()
  
--find_package(SQLite3 REQUIRED)
+-find_package(SQLite3 3.11 REQUIRED)
+-if(NOT TARGET SQLite3::SQLite3) # CMake < 4.3
+-  add_library(SQLite3::SQLite3 ALIAS SQLite::SQLite3)
+-endif()
 +find_package(unofficial-sqlite3 CONFIG REQUIRED)
-+add_library(SQLite::SQLite3 ALIAS unofficial::sqlite3::sqlite3)
- 
- # Would build and run with older versions, but with horrible performance
- # See https://github.com/OSGeo/PROJ/issues/1718
- if(SQLite3_VERSION VERSION_LESS "3.11")
--  message(SEND_ERROR "SQLite3 >= 3.11 required!")
- endif()
  
  ################################################################################
+ # Check for libtiff
 diff --git a/cmake/project-config.cmake.in b/cmake/project-config.cmake.in
-index 0ca48aa..ab4e931 100644
 --- a/cmake/project-config.cmake.in
 +++ b/cmake/project-config.cmake.in
 @@ -27,7 +27,7 @@ if("@CURL_ENABLED@")
@@ -26,7 +25,18 @@ index 0ca48aa..ab4e931 100644
  cmake_policy(POP)
  
 -find_dependency(SQLite3)
-+find_dependency(unofficial-sqlite3)
++find_dependency(unofficial-sqlite3 CONFIG)
  
  if(DEFINED PROJ_CONFIG_FIND_TIFF_DEP)
      find_dependency(TIFF)
+diff --git a/src/lib_proj.cmake b/src/lib_proj.cmake
+--- a/src/lib_proj.cmake
++++ b/src/lib_proj.cmake
+@@ -614,6 +614,6 @@
+ endif()
+ 
+-target_link_libraries(proj PRIVATE SQLite3::SQLite3)
++target_link_libraries(proj PRIVATE unofficial::sqlite3::sqlite3)
+ 
+ if(NLOHMANN_JSON STREQUAL "external")
+   target_compile_definitions(proj PRIVATE EXTERNAL_NLOHMANN_JSON)
