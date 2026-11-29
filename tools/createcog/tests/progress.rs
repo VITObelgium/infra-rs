@@ -3,6 +3,8 @@ use std::{
     process::{Command, Output},
 };
 
+use geo::raster::{formats::FormatProvider, io::RasterIO};
+
 fn run(output: &Path, extra: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_createcog"))
         .args(["--input", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/uc-small.nc")])
@@ -56,8 +58,8 @@ fn default_progress_reports_weighted_progress_without_preparation_details_to_std
     for metric in ["CPU", "RSS", "MiB", "disk read"] {
         assert!(!stderr.contains(metric), "{stderr}");
     }
-    let dataset = gdal::Dataset::open(directory.path().join("output.tif")).unwrap();
-    assert!(dataset.raster_count() > 1);
+    let raster = RasterIO::open_read_only_force_format(directory.path().join("output.tif"), FormatProvider::Gdal).unwrap();
+    assert!(raster.band_count().unwrap() > 1);
 }
 
 #[test]
