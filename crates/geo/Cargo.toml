@@ -75,7 +75,7 @@ polars = {
   ],
   optional = true
 }  # crate dependencies should decide which features to use to avoid unnecessary long compile times
-proj = { version = "0.31", optional = true }
+proj = { version = "0.32", optional = true }
 proj4rs = {
   version = "0.1",
   features = [
