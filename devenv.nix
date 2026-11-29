@@ -230,7 +230,8 @@ in
 
   packages = with pkgs; [
     just
-    lld
+    # Use the wrapped ld.lld so Linux binaries get Nix runtime search paths.
+    (if stdenv.hostPlatform.isLinux then llvmPackages.bintools else lld)
     cargo-nextest
     sccache
     trivy
