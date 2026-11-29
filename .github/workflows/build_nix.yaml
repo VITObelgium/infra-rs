@@ -28,7 +28,7 @@ jobs:
                   name: devenv
                   extraPullNames: geo-overlay
             - name: Install pinned devenv
-              run: nix profile add --accept-flake-config github:cachix/devenv/v2.2.2
+              run: nix profile add --accept-flake-config github:cachix/devenv/v2.4.0
             - name: Configure sccache
               uses: actions/github-script@v9
               with:
