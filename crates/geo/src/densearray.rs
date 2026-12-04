@@ -24,15 +24,8 @@ pub struct DenseArray<T: ArrayNum, Metadata: ArrayMetadata = RasterMetadata> {
 impl<T: Clone + ArrayNum, Metadata: Clone + ArrayMetadata> Clone for DenseArray<T, Metadata> {
     #[inline]
     fn clone(&self) -> DenseArray<T, Metadata> {
-        #[cfg(feature = "allocate")]
-        let data = {
-            let mut data = allocate::aligned_vec_with_capacity(self.data.len());
-            data.extend_from_slice(&self.data);
-            data
-        };
-
-        #[cfg(not(feature = "allocate"))]
-        let data = self.data.clone();
+        let mut data = allocate::aligned_vec_with_capacity(self.data.len());
+        data.extend_from_slice(&self.data);
 
         DenseArray {
             meta: self.meta.clone(),
@@ -53,13 +46,7 @@ impl<T: ArrayNum, Metadata: ArrayMetadata> DenseArray<T, Metadata> {
     }
 
     pub fn into_raw_parts_global_alloc(self) -> (Metadata, Vec<T>) {
-        #[cfg(feature = "allocate")]
-        let data = self.data.to_vec();
-
-        #[cfg(not(feature = "allocate"))]
-        let data = self.data;
-
-        (self.meta, data)
+        (self.meta, self.data.to_vec())
     }
 
     pub fn unary(&self, op: impl Fn(T) -> T) -> Self {
