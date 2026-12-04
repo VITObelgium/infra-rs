@@ -101,10 +101,13 @@ let
         unset NIX_CFLAGS_LINK
       '';
 
-      # Use vendored AWS-LC for static cross builds after Cargo's setup hook.
-      postConfigure = lib.optionalString (pname == "tiles2raster" && (useMusl || useMingw)) ''
-        export AWS_LC_SYS_USE_SYSTEM=0
-      '';
+      # Build bundled AWS-LC on Darwin and for static cross builds after Cargo's setup hook.
+      postConfigure =
+        lib.optionalString
+          (pname == "tiles2raster" && (platformPkgs.stdenv.hostPlatform.isDarwin || useMusl || useMingw))
+          ''
+            export AWS_LC_SYS_USE_SYSTEM=0
+          '';
 
       # Override RUSTFLAGS for musl and mingw
       RUSTFLAGS =
