@@ -36,6 +36,6 @@ wasm-bindgen = { version = "0.2", features = ["serde"] }
 [features]
 default = []
 bench = []
-allocator = []
+
 serde = ["dep:serde"]
 specta = ["dep:specta"]

@@ -24,8 +24,9 @@
 //! - `into_cast<TDest>()`: Casts raster values, reusing the buffer if the destination type is smaller or equal in size
 
 use crate::{Array, ArrayMetadata, ArrayNum, DenseArray, Error, Result};
-use inf::allocate::{AlignedVec, AlignedVecUnderConstruction};
+use inf::allocate::{AlignedVec, AlignedVecUnderConstruction, new_aligned_vec};
 use num::NumCast;
+use std::alloc::{Allocator, Layout, handle_alloc_error};
 use std::any::TypeId;
 use std::mem::size_of;
 
@@ -98,7 +99,7 @@ impl<T: ArrayNum, Meta: ArrayMetadata> Cast for DenseArray<T, Meta> {
             return DenseArray::<TDest, Meta>::new(meta, output).expect("Raster size bug");
         }
 
-        if size_of::<TDest>() <= size_of::<T>() {
+        if size_of::<TDest>() != 0 && size_of::<TDest>() <= size_of::<T>() && self.as_slice().as_ptr().cast::<TDest>().is_aligned() {
             // Reuse the buffer - cast in place
             let (meta, data) = self.into_raw_parts();
             let output = cast_vec_reuse::<T, TDest>(data);
@@ -115,6 +116,9 @@ fn cast_vec_reuse<T: ArrayNum, TDest: ArrayNum>(data: AlignedVec<T>) -> AlignedV
     debug_assert!(size_of::<TDest>() <= size_of::<T>());
 
     let len = data.len();
+    if len == 0 {
+        return new_aligned_vec();
+    }
 
     // Calculate how many TDest elements can fit in the original buffer
     let byte_capacity = data.capacity() * size_of::<T>();
@@ -136,17 +140,22 @@ fn cast_vec_reuse<T: ArrayNum, TDest: ArrayNum>(data: AlignedVec<T>) -> AlignedV
         unsafe { dst_ptr.add(i).write(dst_val) };
     }
 
-    #[cfg(feature = "allocate")]
-    {
-        let (ptr, _, _, alloc) = data.into_parts_with_allocator();
-        unsafe { Vec::from_raw_parts_in(ptr.cast::<TDest>().as_ptr(), len, new_capacity, alloc) }
-    }
+    let (ptr, _, old_capacity, alloc) = data.into_parts_with_allocator();
+    let old_layout = Layout::array::<T>(old_capacity).expect("Existing vector layout");
+    let new_layout = Layout::array::<TDest>(new_capacity).expect("Destination fits in the existing buffer");
 
-    #[cfg(not(feature = "allocate"))]
-    {
-        let (ptr, _, _) = data.into_raw_parts();
-        unsafe { Vec::from_raw_parts(ptr.cast::<TDest>(), len, new_capacity) }
-    }
+    // SAFETY: The old layout fits the allocation. The destination occupies no more bytes.
+    let ptr = match unsafe { alloc.shrink(ptr.cast(), old_layout, new_layout) } {
+        Ok(ptr) => ptr,
+        Err(_) => {
+            // SAFETY: The allocation is unchanged on failure, and T is Copy.
+            unsafe { alloc.deallocate(ptr.cast(), old_layout) };
+            handle_alloc_error(new_layout);
+        }
+    };
+
+    // SAFETY: The allocation now has the destination layout and contains len initialized values.
+    unsafe { Vec::from_raw_parts_in(ptr.cast::<TDest>().as_ptr(), len, new_capacity, alloc) }
 }
 
 /// Free function for casting an array to a different numeric type.

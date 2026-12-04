@@ -24,7 +24,7 @@ wasm-bindgen = "0.2"
 
 [features]
 default = ["lz4"]
-allocate = ["geo/allocate"]
+
 float_png = ["dep:num", "dep:png"]
 gdal = ["geo/gdal-static"]
 lz4 = ["dep:lz4_flex"]

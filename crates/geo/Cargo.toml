@@ -123,7 +123,7 @@ default = [
   "vector-io",
   "vector-processing",
 ]
-allocate = ["inf/allocator"]
+
 arrow = ["dep:arrow"]
 deflate = ["dep:flate2"]
 derive = ["dep:vector_derive"]

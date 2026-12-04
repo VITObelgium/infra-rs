@@ -59,7 +59,7 @@ tileserver = { path = "./tools/tileserver", optional = true }
 
 [features]
 default = ["cog", "gdal-static", "serde", "sqlite"]
-allocate = ["geo/allocate"]
+
 arrow = ["geo/arrow"]
 cog = ["geo/deflate", "geo/raster-io-geotiff"]
 gdal = ["geo/gdal"]

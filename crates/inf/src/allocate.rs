@@ -1,9 +1,6 @@
 use std::mem::MaybeUninit;
 
-#[cfg(feature = "allocator")]
 pub type AlignedVec<T> = Vec<T, allocator::CacheAligned>;
-#[cfg(not(feature = "allocator"))]
-pub type AlignedVec<T> = Vec<T>;
 
 /// Helper struct to create an aligned vec while avoiding unnecessary memory initializaton while constructing.
 pub struct AlignedVecUnderConstruction<T: bytemuck::AnyBitPattern> {
@@ -83,36 +80,19 @@ impl<T: bytemuck::AnyBitPattern> AlignedVecUnderConstruction<T> {
     }
 }
 
-/// Create an empty vector with a cache-line-aligned buffer when the `allocator` feature is enabled.
-/// Otherwise, create a regular `Vec`.
+/// Create an empty vector that uses cache-line-aligned allocations.
 pub fn new_aligned_vec<T>() -> AlignedVec<T> {
-    #[cfg(feature = "allocator")]
-    return Vec::new_in(allocator::CacheAligned);
-
-    #[cfg(not(feature = "allocator"))]
-    return Vec::new();
+    Vec::new_in(allocator::CacheAligned)
 }
 
-/// Create a vec with the buffer aligned to a cache line for simd usage if the simd feature is enabled.
-/// Otherwise a regular Vec is created.
+/// Create an empty cache-line-aligned vector with space for at least `capacity` elements.
 pub fn aligned_vec_with_capacity<T>(capacity: usize) -> AlignedVec<T> {
-    #[cfg(feature = "allocator")]
-    return Vec::with_capacity_in(capacity, allocator::CacheAligned);
-
-    #[cfg(not(feature = "allocator"))]
-    return Vec::with_capacity(capacity);
+    Vec::with_capacity_in(capacity, allocator::CacheAligned)
 }
 
-/// Create a vec with the buffer aligned to a cache line for simd usage if the simd feature is enabled.
-/// Otherwise a regular Vec is created. The vec is of of the requested size filled with `MaybeUninit<T>`
-/// This avoids the cost of initializing the elements, callers will have to initialize the elements themselves.
-/// and convert them to `T` when they are ready.
+/// Create a cache-line-aligned vector of `len` uninitialized elements.
 pub fn aligned_vec_uninit<T>(len: usize) -> AlignedVec<MaybeUninit<T>> {
-    #[cfg(feature = "allocator")]
-    let mut vec = Vec::with_capacity_in(len, allocator::CacheAligned);
-
-    #[cfg(not(feature = "allocator"))]
-    let mut vec = Vec::with_capacity(len);
+    let mut vec = aligned_vec_with_capacity(len);
 
     unsafe {
         vec.set_len(len);
@@ -128,91 +108,98 @@ pub unsafe fn aligned_vec_assume_init<T>(vec: AlignedVec<MaybeUninit<T>>) -> Ali
     unsafe { std::mem::transmute::<AlignedVec<MaybeUninit<T>>, AlignedVec<T>>(vec) }
 }
 
-/// Create a vec with the buffer aligned to a cache line for simd usage if the simd feature is enabled.
-/// Otherwise a regular Vec is created.
+/// Collect an iterator into a cache-line-aligned vector.
 pub fn aligned_vec_from_iter<T, I: IntoIterator<Item = T>>(iter: I) -> AlignedVec<T> {
-    #[cfg(feature = "allocator")]
-    {
-        let mut vec = new_aligned_vec();
-        iter.into_iter().for_each(|item| vec.push(item));
-        vec
-    }
-
-    #[cfg(not(feature = "allocator"))]
-    return Vec::from_iter(iter);
+    let mut vec = new_aligned_vec();
+    vec.extend(iter);
+    vec
 }
 
-/// Create a vec with the buffer aligned to a cache line for simd usage if the simd feature is enabled.
-/// Otherwise a regular Vec is created.
+/// Copy a slice into a cache-line-aligned vector.
 pub fn aligned_vec_from_slice<T: Copy>(slice: &[T]) -> AlignedVec<T> {
-    #[cfg(feature = "allocator")]
-    {
-        let mut vec = aligned_vec_with_capacity(slice.len());
-        vec.extend_from_slice(slice);
-        vec
-    }
-
-    #[cfg(not(feature = "allocator"))]
-    return slice.to_vec();
+    let mut vec = aligned_vec_with_capacity(slice.len());
+    vec.extend_from_slice(slice);
+    vec
 }
 
-/// Create a vec with the buffer aligned to a cache line for simd usage if the simd feature is enabled.
-/// Otherwise a regular Vec is created.
+/// Create a cache-line-aligned vector containing `len` copies of `val`.
 pub fn aligned_vec_filled_with<T: Copy>(val: T, len: usize) -> AlignedVec<T> {
-    #[cfg(feature = "allocator")]
-    {
-        let mut vec = aligned_vec_with_capacity(len);
-        vec.resize(len, val);
-        vec
-    }
-
-    #[cfg(not(feature = "allocator"))]
-    return vec![val; len];
+    let mut vec = aligned_vec_with_capacity(len);
+    vec.resize(len, val);
+    vec
 }
 
-/// # Safety
-///
-/// `T` and `TDest` must have the same size.
+/// Reinterpret the vector's elements as another type of the same size.
 pub fn cast_aligned_vec<T: bytemuck::NoUninit, TDest: bytemuck::AnyBitPattern>(data: AlignedVec<T>) -> AlignedVec<TDest> {
     assert!(
         std::mem::size_of::<T>() == std::mem::size_of::<TDest>(),
         "Cannot reinterpret AlignedVec<T> to AlignedVec<TDest> because their sizes do not match"
     );
 
-    #[cfg(feature = "allocator")]
-    {
-        let (ptr, len, cap, alloc) = data.into_parts_with_allocator();
-
-        unsafe { Vec::from_raw_parts_in(ptr.cast::<TDest>().as_ptr(), len, cap, alloc) }
+    if align_of::<T>() != align_of::<TDest>() {
+        return aligned_vec_from_iter(data.iter().copied().map(bytemuck::cast));
     }
 
-    #[cfg(not(feature = "allocator"))]
-    bytemuck::cast_vec(data)
+    let (ptr, len, cap, alloc) = data.into_parts_with_allocator();
+    // SAFETY: The element layouts match and every destination bit pattern is valid.
+    unsafe { Vec::from_raw_parts_in(ptr.cast::<TDest>().as_ptr(), len, cap, alloc) }
 }
 
-#[cfg(feature = "allocator")]
 pub mod allocator {
-    use std::alloc::{AllocError, Layout};
+    use std::{
+        alloc::{AllocError, Allocator, Global, Layout},
+        ptr::NonNull,
+    };
 
-    const CACHELINE_ALIGN: usize = 64; // Common cache line size
+    const CACHELINE_ALIGN: usize = 64;
 
     #[derive(Clone)]
     pub struct CacheAligned;
 
-    unsafe impl std::alloc::Allocator for CacheAligned {
-        fn allocate(&self, layout: Layout) -> Result<std::ptr::NonNull<[u8]>, AllocError> {
-            let aligned_layout = Layout::from_size_align(layout.size(), CACHELINE_ALIGN).map_err(|_| AllocError)?;
-
-            let ptr = unsafe { std::alloc::alloc(aligned_layout) };
-
-            let ptr = std::ptr::NonNull::new(ptr).ok_or(std::alloc::AllocError)?;
-            // SAFETY: we just allocated `layout.size()` bytes.
-            Ok(std::ptr::NonNull::slice_from_raw_parts(ptr, layout.size()))
+    unsafe impl Allocator for CacheAligned {
+        fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            Global.allocate(layout.align_to(CACHELINE_ALIGN).map_err(|_| AllocError)?)
         }
 
-        unsafe fn deallocate(&self, ptr: std::ptr::NonNull<u8>, layout: std::alloc::Layout) {
-            let aligned_layout = Layout::from_size_align(layout.size(), CACHELINE_ALIGN).expect("Invalid layout for cache line alignment");
-            unsafe { std::alloc::dealloc(ptr.as_ptr(), aligned_layout) };
+        unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+            let aligned_layout = layout.align_to(CACHELINE_ALIGN).expect("Layout fit a cache-aligned allocation");
+            // SAFETY: The caller supplies a fitting layout, and this is the alignment used by Global.
+            unsafe { Global.deallocate(ptr, aligned_layout) };
         }
+
+        unsafe fn shrink(&self, ptr: NonNull<u8>, old_layout: Layout, new_layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            let old_aligned = old_layout.align_to(CACHELINE_ALIGN).map_err(|_| AllocError)?;
+            let new_aligned = new_layout.align_to(CACHELINE_ALIGN).map_err(|_| AllocError)?;
+            // A change in the requested alignment can leave the actual allocation layout unchanged.
+            if old_aligned == new_aligned {
+                return Ok(NonNull::slice_from_raw_parts(ptr, new_layout.size()));
+            }
+
+            // SAFETY: Both layouts use the alignment required by Global and their sizes are unchanged.
+            unsafe { Global.shrink(ptr, old_aligned, new_aligned) }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aligned_vec_uses_cache_line_alignment_without_features() {
+        let values = aligned_vec_from_slice(&[1_u8, 2, 3]);
+        assert_eq!(values.as_ptr().addr() % 64, 0);
+    }
+
+    #[test]
+    fn aligned_vec_honors_alignment_larger_than_a_cache_line() {
+        #[repr(align(128))]
+        struct OverAligned {
+            _value: u8,
+        }
+
+        let mut values = new_aligned_vec();
+        values.push(OverAligned { _value: 1 });
+        assert!(values.as_ptr().is_aligned());
     }
 }
