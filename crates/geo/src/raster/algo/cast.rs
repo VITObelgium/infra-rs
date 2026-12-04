@@ -145,13 +145,12 @@ fn cast_vec_reuse<T: ArrayNum, TDest: ArrayNum>(data: AlignedVec<T>) -> AlignedV
     let new_layout = Layout::array::<TDest>(new_capacity).expect("Destination fits in the existing buffer");
 
     // SAFETY: The old layout fits the allocation. The destination occupies no more bytes.
-    let ptr = match unsafe { alloc.shrink(ptr.cast(), old_layout, new_layout) } {
-        Ok(ptr) => ptr,
-        Err(_) => {
-            // SAFETY: The allocation is unchanged on failure, and T is Copy.
-            unsafe { alloc.deallocate(ptr.cast(), old_layout) };
-            handle_alloc_error(new_layout);
-        }
+    let ptr = if let Ok(ptr) = unsafe { alloc.shrink(ptr.cast(), old_layout, new_layout) } {
+        ptr
+    } else {
+        // SAFETY: The allocation is unchanged on failure, and T is Copy.
+        unsafe { alloc.deallocate(ptr.cast(), old_layout) };
+        handle_alloc_error(new_layout);
     };
 
     // SAFETY: The allocation now has the destination layout and contains len initialized values.
