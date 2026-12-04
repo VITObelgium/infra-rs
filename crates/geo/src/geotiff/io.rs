@@ -229,8 +229,6 @@ pub fn parse_chunk_data_into_buffer<T: ArrayNum>(
     chunk_data: &[u8],
     decoded_chunk_data: &mut [T],
 ) -> Result<()> {
-    debug_assert!(chunk_data.len() > 4);
-
     match compression {
         Some(Compression::Lzw) => lzw_decompress_to::<T>(chunk_data, decoded_chunk_data)?,
         Some(Compression::Zstd) => zstd_decompress_to::<T>(chunk_data, decoded_chunk_data)?,
@@ -536,6 +534,14 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn parse_chunk_accepts_a_single_uncompressed_byte() -> Result<()> {
+        let mut pixels = [0u8];
+        parse_chunk_data_into_buffer(1, None, None, None, &[42], &mut pixels)?;
+        assert_eq!(pixels, [42]);
+        Ok(())
+    }
 
     #[test]
     fn merge_overview_uses_scale_for_requested_band() -> Result<()> {
