@@ -9,7 +9,7 @@ harness = false
 name = "colormapping"
 
 [dependencies]
-approx = "0.5"
+approx = "0.7"
 bytemuck = { version = "1.25", features = ["derive", "extern_crate_alloc"] }
 log = "0.4"
 num = "0.4"

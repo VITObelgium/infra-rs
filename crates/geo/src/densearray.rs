@@ -379,6 +379,10 @@ impl<T: ArrayNum, Metadata: ArrayMetadata> AbsDiffEq for DenseArray<T, Metadata>
 }
 
 impl<T: ArrayNum + RelativeEq, Metadata: ArrayMetadata> RelativeEq for DenseArray<T, Metadata> {
+    fn default_relative_epsilon() -> T::Epsilon {
+        T::default_relative_epsilon()
+    }
+
     fn default_max_relative() -> T::Epsilon {
         T::default_max_relative()
     }

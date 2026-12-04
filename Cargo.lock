@@ -152,6 +152,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "approx"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b26ef1abb587d09002f7f3167b3fffc877cbcbb4639fb6c1a701579b4510757a"
+dependencies = [
+ "paste",
+]
+
+[[package]]
 name = "ar_archive_writer"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2079,7 +2088,7 @@ dependencies = [
 name = "geo"
 version = "2026.10.29"
 dependencies = [
- "approx",
+ "approx 0.7.0",
  "arrow",
  "bon",
  "bytemuck",
@@ -2143,7 +2152,7 @@ version = "0.7.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c180387602f8ab649c98dd5e9540e42cdb40a62455fc4790f4d80e15d31daac5"
 dependencies = [
- "approx",
+ "approx 0.5.1",
  "num-traits",
  "serde",
  "thiserror 2.0.21",
@@ -2709,7 +2718,7 @@ dependencies = [
 name = "inf"
 version = "2026.10.29"
 dependencies = [
- "approx",
+ "approx 0.7.0",
  "bytemuck",
  "criterion",
  "ctor",
@@ -3726,7 +3735,7 @@ version = "0.7.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ddeed8580d347d2abf3dcf06a5f0b3dc020258338526b277847cd4248a70fc64"
 dependencies = [
- "approx",
+ "approx 0.5.1",
  "bytemuck",
  "libm",
  "palette_derive",
@@ -6431,7 +6440,7 @@ dependencies = [
 name = "tiler"
 version = "2026.10.29"
 dependencies = [
- "approx",
+ "approx 0.7.0",
  "ctor",
  "gdal",
  "geo",

@@ -1396,7 +1396,7 @@ mod tests {
     use path_macro::path;
 
     use crate::{
-        Array, FIRST_BAND, Nodata as _, Point, ZoomLevelStrategy,
+        Array, FIRST_BAND, Nodata as _, ZoomLevelStrategy,
         cog::{CogCreationOptions, PredictorSelection, create_cog_tiles, debug},
         raster::{Compression, DenseRaster, Predictor, RasterReadWrite},
         testutils,
@@ -2085,14 +2085,22 @@ mod tests {
             // Top right tile
             let (cog_tile_location, geo_ref) = &bounds[2];
             assert_eq!(cog_tile_location[0].offset, cog_tiles[2].offset);
-            assert_relative_eq!(geo_ref.top_left(), Point::new(547900.6187481433, 6731350.458905762), epsilon = 1e-6);
+            assert_relative_eq!(
+                geo_ref.top_left().x_y(),
+                (547900.6187481433, 6731350.458905762),
+                epsilon = (1e-6, 1e-6)
+            );
         }
 
         {
             // Bottom right tile
             let (cog_tile_location, geo_ref) = &bounds[5];
             assert_eq!(cog_tile_location[0].offset, cog_tiles[5].offset);
-            assert_relative_eq!(geo_ref.top_left(), Point::new(547900.6187481433, 6574807.424977721), epsilon = 1e-6);
+            assert_relative_eq!(
+                geo_ref.top_left().x_y(),
+                (547900.6187481433, 6574807.424977721),
+                epsilon = (1e-6, 1e-6)
+            );
         }
 
         Ok(())

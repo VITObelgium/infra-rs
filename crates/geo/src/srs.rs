@@ -79,7 +79,7 @@ mod tests {
         let proj_result = proj_transformer.transform_point(point)?;
         let proj4rs_result = proj4rs_transformer.transform_point(point)?;
 
-        assert_relative_eq!(proj_result, proj4rs_result, epsilon = 1e-3);
+        assert_relative_eq!(proj_result.x_y(), proj4rs_result.x_y(), epsilon = (1e-3, 1e-3));
 
         Ok(())
     }

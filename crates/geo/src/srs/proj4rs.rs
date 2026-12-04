@@ -320,7 +320,7 @@ mod tests {
         let p = trans
             .transform_point(Point::from(Coordinate::latlon(51.04223683846715, 3.5713882022278653)).to_radians())
             .unwrap();
-        assert_relative_eq!(p, Point::new(94079.44534873398, 192751.6060780408), epsilon = 1e-1);
+        assert_relative_eq!(p.x_y(), (94079.44534873398, 192751.6060780408), epsilon = (1e-1, 1e-1));
     }
 
     #[test]
@@ -330,11 +330,7 @@ mod tests {
             .transform_coordinate(Coordinate::latlon(51.04223683846715, 3.5713882022278653))
             .unwrap();
 
-        assert_relative_eq!(
-            Into::<Point>::into(p),
-            Point::new(94079.44534873398, 192751.6060780408),
-            epsilon = 1e-1
-        );
+        assert_relative_eq!(Point::from(p).x_y(), (94079.44534873398, 192751.6060780408), epsilon = (1e-1, 1e-1));
     }
 
     #[test]

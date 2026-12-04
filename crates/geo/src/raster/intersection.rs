@@ -107,12 +107,12 @@ mod tests {
             None,
         );
         assert_relative_eq!(
-            meta.cell_center(Cell::from_row_col(0, 0)),
-            Point::new(
+            meta.cell_center(Cell::from_row_col(0, 0)).x_y(),
+            (
                 TRANS.top_left().x() + (TRANS.cell_size_x() / 2.0),
                 TRANS.top_left().y() + (TRANS.cell_size_y() / 2.0)
             ),
-            epsilon = 1e-6
+            epsilon = (1e-6, 1e-6)
         );
 
         // Cell to point and back
