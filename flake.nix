@@ -33,17 +33,22 @@
 
         cargoToml = fromTOML (builtins.readFile ./Cargo.toml);
         version = cargoToml.workspace.package.version;
+        rustToolchain = pkgs.rust-bin.stable."1.100.1".minimal;
+        rustPlatform = pkgs.makeRustPlatform {
+          cargo = rustToolchain;
+          rustc = rustToolchain;
+        };
 
         # Use the same static GDAL/PROJ/OpenSSL package stack as the release
         # builds in .github/workflows/release.yaml.
         mkTool =
           { pname }:
-          pkgs.rustPlatform.buildRustPackage {
+          rustPlatform.buildRustPackage {
             inherit pname version;
             src = ./.;
 
             cargoDeps =
-              (pkgs.rustPlatform.importCargoLock.override {
+              (rustPlatform.importCargoLock.override {
                 fetchgit =
                   args:
                   if args.url == "https://github.com/georust/gdal.git" then

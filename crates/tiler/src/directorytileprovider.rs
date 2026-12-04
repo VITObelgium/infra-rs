@@ -53,11 +53,11 @@ impl DirectoryTileProvider {
                             layers.insert(layer.id, layer);
                         }
 
-                        log::info!("Serving {}, layer count: {}", &file_entry.path().to_string_lossy(), layer_count);
+                        log::info!("Serving {}, layer count: {}", file_entry.path().to_string_lossy(), layer_count);
                     }
                 }
                 Err(e) => {
-                    log::warn!("Error serving {}: {}", &file_entry.path().to_string_lossy(), e);
+                    log::warn!("Error serving {}: {}", file_entry.path().to_string_lossy(), e);
                 }
             }
         }

@@ -138,7 +138,7 @@ fn cast_vec_reuse<T: ArrayNum, TDest: ArrayNum>(data: AlignedVec<T>) -> AlignedV
 
     #[cfg(feature = "allocate")]
     {
-        let (ptr, _, _, alloc) = data.into_parts_with_alloc();
+        let (ptr, _, _, alloc) = data.into_parts_with_allocator();
         unsafe { Vec::from_raw_parts_in(ptr.cast::<TDest>().as_ptr(), len, new_capacity, alloc) }
     }
 

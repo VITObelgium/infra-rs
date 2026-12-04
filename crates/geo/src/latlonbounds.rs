@@ -191,12 +191,7 @@ impl LatLonBounds {
             return false;
         }
 
-        let contains_unwrapped = area.east() <= self.east() && area.west() >= self.west();
-        if contains_unwrapped {
-            return true;
-        }
-
-        false
+        area.east() <= self.east() && area.west() >= self.west()
     }
 
     pub fn intersects(&self, area: &LatLonBounds) -> bool {
@@ -205,12 +200,7 @@ impl LatLonBounds {
             return false;
         }
 
-        let longitude_intersects = area.east() > self.west() && area.west() < self.east();
-        if longitude_intersects {
-            return true;
-        }
-
-        false
+        area.east() > self.west() && area.west() < self.east()
     }
 
     pub fn intersection(&self, other: &LatLonBounds) -> LatLonBounds {

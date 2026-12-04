@@ -26,7 +26,7 @@ requirements:
     - ${{ compiler('cxx') }}
     - if: unix
       then: ${{ stdlib('c') }}
-    - rust 1.95.*
+    - rust 1.100.*
     - libclang
     - clang
     - python >=3.11
