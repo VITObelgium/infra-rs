@@ -69,7 +69,7 @@ test_warp:
     cargo nextest run --release --profile integration -p geo --no-default-features --features=gdal-static,proj4rs,rayon,raster-io-geotiff --no-capture run_all_warp_integration_tests
 
 test_debug_py:
-    @ {{ devenv_nightly }} 'set -o pipefail; cargo nextest run --profile ci --workspace --all-features'
+    cargo nextest run --profile ci --workspace --all-features
 
 test_release_py:
     cargo nextest run --profile ci --workspace --features=serde,gdal,gdal-static,derive,vector,vector-io-xlsx,rayon,python --release

@@ -54,7 +54,7 @@ impl<T: ArrayNum, Metadata: ArrayMetadata> DenseArray<T, Metadata> {
 
     pub fn into_raw_parts_global_alloc(self) -> (Metadata, Vec<T>) {
         #[cfg(feature = "allocate")]
-        let data = self.data.to_vec_in(std::alloc::Global);
+        let data = self.data.to_vec();
 
         #[cfg(not(feature = "allocate"))]
         let data = self.data;

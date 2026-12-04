@@ -23,7 +23,7 @@ them.
 
 The `packaging` environment contains the packaging tools. The
 `pixi-build-rattler-build` backend creates separate conda **build** and **host**
-environments from `recipe.yaml`: Rust 1.95, the C/C++ compilers, Python, Git, and
+environments from `recipe.yaml`: Rust 1.100, the C/C++ compilers, Python, Git, and
 pkg-config (pkgconf on Windows) are build tools; GDAL, PROJ, and SQLite come from
 the host environment.
 The existing Pixi Python-testing environment is unchanged.

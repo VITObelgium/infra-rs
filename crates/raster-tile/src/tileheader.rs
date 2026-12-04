@@ -2,7 +2,7 @@ use geo::ArrayDataType;
 
 use crate::{Error, Result};
 
-pub const RASTER_TILE_SIGNATURE: u32 = u32::from_le_bytes([b'T', b'I', b'L', b'E']);
+pub const RASTER_TILE_SIGNATURE: u32 = u32::from_le_bytes(*b"TILE");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

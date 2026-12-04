@@ -1,4 +1,3 @@
-#![cfg_attr(feature = "allocate", feature(allocator_api))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub type Result<T = ()> = std::result::Result<T, Error>;

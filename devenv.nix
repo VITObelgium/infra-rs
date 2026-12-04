@@ -7,6 +7,7 @@
 let
   cargoToml = fromTOML (builtins.readFile ./Cargo.toml);
   version = cargoToml.workspace.package.version;
+  rustVersion = "1.100.1";
 
   # Use pkgs-mod's mkBuildEnv to get properly configured musl/mingw packages
   buildEnv = inputs.pkgs-mod.lib.mkBuildEnv pkgs.system;
@@ -15,12 +16,8 @@ let
   pkgsMusl = buildEnv.pkgsStaticMusl;
   pkgsMingw = mingwBuildEnv.pkgsMingw;
 
-  # Use pkgsStatic.rustPlatform which has musl target built-in
-  rustPlatformMusl = pkgs.pkgsStatic.rustPlatform;
-
   # Cross-compilation setup for MinGW
   pkgsCross = pkgsMingw.pkgsCross.mingwW64;
-  rustPlatformMingw = pkgsCross.rustPlatform;
 
   mkRustTool =
     {
@@ -29,13 +26,13 @@ let
       useMingw ? false,
     }:
     let
-      rustPlatform =
+      platformPkgs =
         if useMusl then
-          rustPlatformMusl
+          pkgs.pkgsStatic
         else if useMingw then
-          rustPlatformMingw
+          pkgsCross
         else
-          pkgs.rustPlatform;
+          pkgs;
       buildInputsPkgs =
         if useMusl then
           pkgsMusl
@@ -50,6 +47,13 @@ let
           "x86_64-pc-windows-gnu"
         else
           null;
+      rustToolchain = pkgs.rust-bin.stable.${rustVersion}.minimal.override {
+        targets = lib.optional (targetTriple != null) targetTriple;
+      };
+      rustPlatform = platformPkgs.makeRustPlatform {
+        cargo = rustToolchain;
+        rustc = rustToolchain;
+      };
 
     in
     rustPlatform.buildRustPackage {
@@ -161,6 +165,7 @@ in
     (inputs.pkgs-mod.lib.mkOverlay {
       static = true;
     })
+    inputs.rust-overlay.overlays.default
   ];
 
   profiles = {
@@ -225,7 +230,7 @@ in
   languages.rust = {
     enable = true;
     channel = "stable";
-    version = "1.95.0";
+    version = rustVersion;
   };
 
   packages = with pkgs; [

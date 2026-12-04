@@ -146,7 +146,11 @@ pub fn aligned_vec_from_iter<T, I: IntoIterator<Item = T>>(iter: I) -> AlignedVe
 /// Otherwise a regular Vec is created.
 pub fn aligned_vec_from_slice<T: Copy>(slice: &[T]) -> AlignedVec<T> {
     #[cfg(feature = "allocator")]
-    return slice.to_vec_in(allocator::CacheAligned);
+    {
+        let mut vec = aligned_vec_with_capacity(slice.len());
+        vec.extend_from_slice(slice);
+        vec
+    }
 
     #[cfg(not(feature = "allocator"))]
     return slice.to_vec();
@@ -177,7 +181,7 @@ pub fn cast_aligned_vec<T: bytemuck::NoUninit, TDest: bytemuck::AnyBitPattern>(d
 
     #[cfg(feature = "allocator")]
     {
-        let (ptr, len, cap, alloc) = data.into_parts_with_alloc();
+        let (ptr, len, cap, alloc) = data.into_parts_with_allocator();
 
         unsafe { Vec::from_raw_parts_in(ptr.cast::<TDest>().as_ptr(), len, cap, alloc) }
     }

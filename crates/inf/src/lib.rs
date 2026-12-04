@@ -1,4 +1,3 @@
-#![cfg_attr(feature = "allocator", feature(allocator_api))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 extern crate approx;
