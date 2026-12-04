@@ -79,6 +79,11 @@
               pkg-mod-proj
             ];
 
+            # Build bundled AWS-LC on Darwin after Cargo's setup hook.
+            postConfigure = lib.optionalString (pname == "tiles2raster" && pkgs.stdenv.hostPlatform.isDarwin) ''
+              export AWS_LC_SYS_USE_SYSTEM=0
+            '';
+
             cargoBuildFlags = [
               "-p"
               pname
