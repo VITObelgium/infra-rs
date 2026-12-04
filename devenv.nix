@@ -95,6 +95,17 @@ let
         pkg-mod-proj
       ];
 
+      # The static stdenv's link flags also reach Cargo's GNU build scripts
+      # and proc macros. Leave static CRT selection to the musl target.
+      preConfigure = lib.optionalString useMusl ''
+        unset NIX_CFLAGS_LINK
+      '';
+
+      # Use vendored AWS-LC for static cross builds after Cargo's setup hook.
+      postConfigure = lib.optionalString (pname == "tiles2raster" && (useMusl || useMingw)) ''
+        export AWS_LC_SYS_USE_SYSTEM=0
+      '';
+
       # Override RUSTFLAGS for musl and mingw
       RUSTFLAGS =
         if useMusl then
