@@ -147,24 +147,53 @@ where
     }
 
     fn abs_diff_eq(&self, other: &Self, epsilon: Self::Epsilon) -> bool {
-        self.top_left.abs_diff_eq(&other.top_left, epsilon) && self.bottom_right.abs_diff_eq(&other.bottom_right, epsilon)
+        self.top_left.x().abs_diff_eq(&other.top_left.x(), epsilon)
+            && self.top_left.y().abs_diff_eq(&other.top_left.y(), epsilon)
+            && self.bottom_right.x().abs_diff_eq(&other.bottom_right.x(), epsilon)
+            && self.bottom_right.y().abs_diff_eq(&other.bottom_right.y(), epsilon)
     }
 }
 
 impl<T: PartialEq + std::fmt::Debug + Copy + CoordNum + RelativeEq<Epsilon = T>> RelativeEq for Rect<T> {
+    fn default_relative_epsilon() -> Self::Epsilon {
+        T::default_relative_epsilon()
+    }
+
     fn default_max_relative() -> Self::Epsilon {
         T::default_max_relative()
     }
 
     fn relative_eq(&self, other: &Self, epsilon: Self::Epsilon, max_relative: Self::Epsilon) -> bool {
-        Point::<T>::relative_eq(&self.top_left, &other.top_left, epsilon, max_relative)
-            && Point::<T>::relative_eq(&self.bottom_right, &other.bottom_right, epsilon, max_relative)
+        self.top_left.x().relative_eq(&other.top_left.x(), epsilon, max_relative)
+            && self.top_left.y().relative_eq(&other.top_left.y(), epsilon, max_relative)
+            && self.bottom_right.x().relative_eq(&other.bottom_right.x(), epsilon, max_relative)
+            && self.bottom_right.y().relative_eq(&other.bottom_right.y(), epsilon, max_relative)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abs_diff_eq_compares_every_coordinate() {
+        let base = Rect::from_points(Point::new(1.0, 4.0), Point::new(3.0, 2.0));
+        let close = Rect::from_points(Point::new(1.01, 4.01), Point::new(3.01, 2.01));
+        let far = Rect::from_points(Point::new(1.01, 4.01), Point::new(3.01, 2.1));
+
+        approx::assert_abs_diff_eq!(base, close, epsilon = 0.02);
+        approx::assert_abs_diff_ne!(base, far, epsilon = 0.02);
+    }
+
+    #[test]
+    fn relative_eq_compares_every_coordinate() {
+        let base = Rect::from_points(Point::new(100.0, 400.0), Point::new(300.0, 200.0));
+        let close = Rect::from_points(Point::new(101.0, 401.0), Point::new(301.0, 201.0));
+        let far = Rect::from_points(Point::new(105.0, 401.0), Point::new(301.0, 201.0));
+
+        approx::assert_relative_eq!(base, close, max_relative = 0.02);
+        approx::assert_relative_ne!(base, far, max_relative = 0.02);
+    }
 
     #[test]
     fn test_rectangle_intersection() {

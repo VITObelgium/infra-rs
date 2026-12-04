@@ -149,6 +149,10 @@ impl AbsDiffEq for GeoTransform {
 }
 
 impl RelativeEq for GeoTransform {
+    fn default_relative_epsilon() -> Self::Epsilon {
+        f64::default_relative_epsilon()
+    }
+
     fn default_max_relative() -> Self::Epsilon {
         f64::default_max_relative()
     }

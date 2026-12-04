@@ -241,6 +241,10 @@ impl AbsDiffEq for LatLonBounds {
 }
 
 impl RelativeEq for LatLonBounds {
+    fn default_relative_epsilon() -> Self::Epsilon {
+        f64::default_relative_epsilon()
+    }
+
     fn default_max_relative() -> <f64 as AbsDiffEq>::Epsilon {
         f64::default_max_relative()
     }

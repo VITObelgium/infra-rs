@@ -27,7 +27,7 @@ sqlite = { path = "../sqlite" }
 thiserror = "2.0"
 
 [dev-dependencies]
-approx = "0.5"
+approx = "0.7"
 ctor = "1.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 path_macro = "1.0"

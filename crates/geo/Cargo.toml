@@ -28,7 +28,7 @@ harness = false
 name = "simd"
 
 [dependencies]
-approx = "0.5"
+approx = "0.7"
 arrow = { version = "60", optional = true }
 bon = { version = "3.10", optional = true }
 bytemuck = { version = "1.25" }
