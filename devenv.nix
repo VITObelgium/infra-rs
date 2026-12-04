@@ -253,8 +253,8 @@ in
     trivy
     just
     pkg-config
-    python313
-    python313Packages.pyarrow
+    python3
+    python3Packages.pyarrow
     pkg-mod-openssl
     pkg-mod-gdal
     pkg-mod-proj
