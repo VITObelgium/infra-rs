@@ -61,7 +61,7 @@ jobs:
                   extraPullNames: geo-overlay
 
             - name: Install devenv.sh
-              run: nix profile add --accept-flake-config github:cachix/devenv/v2.0.5
+              run: nix profile add --accept-flake-config github:cachix/devenv/v2.4.0
 
             - name: Create archives and upload
               if: matrix.os == 'ubuntu-latest'
