@@ -9,7 +9,7 @@ use std::str::FromStr;
 #[cfg(feature = "serde")]
 use crate::bigarray::BigArray;
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[cfg_attr(target_arch = "wasm32", derive(tsify::Tsify), tsify(from_wasm_abi))]
 #[cfg_attr(any(feature = "serde", target_arch = "wasm32"), derive(serde::Serialize, serde::Deserialize))]
 pub enum ColorMapDirection {
