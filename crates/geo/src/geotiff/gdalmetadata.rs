@@ -7,11 +7,7 @@ use xml::{
 use super::gdalghostdata::Interleave;
 
 #[derive(Debug, Clone, Default)]
-#[cfg_attr(
-    target_arch = "wasm32",
-    derive(tsify::Tsify, serde::Serialize, serde::Deserialize),
-    tsify(from_wasm_abi, into_wasm_abi)
-)]
+#[cfg_attr(target_arch = "wasm32", derive(tsify::Tsify, serde::Serialize, serde::Deserialize))]
 pub struct TiffStats {
     pub minimum_value: f64,
     pub maximum_value: f64,

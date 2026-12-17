@@ -10,10 +10,9 @@ use std::str::FromStr;
 use crate::bigarray::BigArray;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-#[cfg_attr(target_arch = "wasm32", derive(tsify::Tsify), tsify(from_wasm_abi))]
+#[cfg_attr(target_arch = "wasm32", derive(tsify::Tsify))]
 #[cfg_attr(any(feature = "serde", target_arch = "wasm32"), derive(serde::Serialize, serde::Deserialize))]
 pub enum ColorMapDirection {
-    #[cfg_attr(target_arch = "wasm32", tsify(from_wasm_abi))]
     #[default]
     Regular,
     Reversed,
@@ -172,7 +171,7 @@ impl<const N: usize> Default for ProcessedColorMap<N> {
 
 #[derive(Debug, Clone, Copy, PartialEq, strum::EnumString, strum::Display)]
 #[strum(serialize_all = "lowercase")]
-#[cfg_attr(target_arch = "wasm32", derive(tsify::Tsify), tsify(from_wasm_abi))]
+#[cfg_attr(target_arch = "wasm32", derive(tsify::Tsify))]
 #[cfg_attr(feature = "specta", derive(specta::Type))]
 #[cfg_attr(any(feature = "serde", target_arch = "wasm32"), derive(serde::Serialize, serde::Deserialize))]
 pub enum ColorMapPreset {

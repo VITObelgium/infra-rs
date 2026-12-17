@@ -12,17 +12,6 @@ pub struct LatLonBounds {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 impl LatLonBounds {
-    /// Return the convex hull of two points; the smallest bounds that contains both.
-    pub fn hull(a: Coordinate, b: Coordinate) -> LatLonBounds {
-        let mut bounds = LatLonBounds {
-            sw: a,
-            ne: a,
-            bounded: true,
-        };
-        bounds.extend(b);
-        bounds
-    }
-
     pub fn to_geojson(&self) -> String {
         format!(
             r#"{{"type":"Polygon","coordinates":[[[{},{}],[{},{}],[{},{}],[{},{}],[{},{}]]]}}"#,
@@ -41,6 +30,17 @@ impl LatLonBounds {
 }
 
 impl LatLonBounds {
+    /// Return the convex hull of two points; the smallest bounds that contains both.
+    pub fn hull(a: Coordinate, b: Coordinate) -> LatLonBounds {
+        let mut bounds = LatLonBounds {
+            sw: a,
+            ne: a,
+            bounded: true,
+        };
+        bounds.extend(b);
+        bounds
+    }
+
     /// Return a bounds covering the entire (unwrapped) world.
     pub const fn world() -> LatLonBounds {
         LatLonBounds {
