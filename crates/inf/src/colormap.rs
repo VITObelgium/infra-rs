@@ -486,10 +486,10 @@ impl<const N: usize> ProcessedColorMap<N> {
         let end_index = (self.cmap.len() as f64 * fade_stop) as usize;
         let transparency_increment = 1.0 / end_index as f64;
         let mut alpha = 0.0;
-        for i in 0..end_index {
+        (0..end_index).for_each(|i| {
             self.cmap[i].a = (alpha * 255.0) as u8;
             alpha += transparency_increment;
-        }
+        });
     }
 
     pub fn apply_opacity_fade_out(&mut self, fade_start: f64) {
