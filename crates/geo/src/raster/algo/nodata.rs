@@ -6,9 +6,8 @@ where
     RasterType: Array,
 {
     ras.iter_mut().for_each(|x| {
-        if x.is_nodata() {
-            *x = new_value;
-        }
+        // An unconditional store lets LLVM replace the per-lane branches with a vector select.
+        *x = if x.is_nodata() { new_value } else { *x };
     });
 }
 
