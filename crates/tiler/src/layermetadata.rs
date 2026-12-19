@@ -1,4 +1,5 @@
 use crate::tileformat::TileFormat;
+#[cfg(feature = "gdal")]
 use gdal::raster::GdalDataType;
 use geo::ArrayDataType;
 use geo::{Coordinate, LatLonBounds, crs::Epsg};
@@ -41,6 +42,7 @@ pub enum LayerSourceType {
     GeoTiff,
     CloudOptimizedGeoTiff,
     Netcdf,
+    Vrt,
     Unknown,
 }
 
@@ -144,6 +146,7 @@ impl LayerMetadata {
     }
 }
 
+#[cfg(feature = "gdal")]
 pub fn to_raster_data_type(type_info: GdalDataType) -> ArrayDataType {
     match type_info {
         GdalDataType::Int8 => ArrayDataType::Int8,

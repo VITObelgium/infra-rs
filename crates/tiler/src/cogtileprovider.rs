@@ -12,11 +12,10 @@ use inf::Legend;
 use raster_tile::{CompressionAlgorithm, RasterTileIO};
 
 use crate::{
-    Error, PixelFormat, Result, TileProvider, imageprocessing,
+    Error, PixelFormat, Result, TileProvider, WarpingTileProvider, imageprocessing,
     layermetadata::{LayerId, LayerMetadata, LayerSourceType},
     tiledata::TileData,
     tileformat::TileFormat,
-    tileio,
     tileprovider::{ColorMappedTileRequest, TileRequest, unique_layer_id},
     tileproviderfactory::TileProviderOptions,
 };
@@ -34,7 +33,7 @@ impl CogTileProvider {
         let cog = Arc::new(WebTilesReader::new(GeoTiffMetadata::from_file(path)?)?);
         let meta = cog.cog_metadata();
         let tile_info = cog.tile_info();
-        let wgs84_meta = meta.geo_reference.warped_to_epsg(crs::epsg::WGS84)?;
+        let bounds = crate::rasterprocessing::metadata_bounds_wgs84(meta.geo_reference.clone())?;
 
         let base_meta = LayerMetadata {
             id: unique_layer_id(),
@@ -48,7 +47,7 @@ impl CogTileProvider {
                 .map_or("COG".to_string(), |name| name.to_string_lossy().into_owned()),
             description: String::default(),
             epsg: Some(crs::epsg::WGS84_WEB_MERCATOR),
-            bounds: wgs84_meta.latlonbounds().array(),
+            bounds: bounds.array(),
             url: "".to_string(),
             source_is_web_mercator: true,
             supports_dpi_ratio: false,
@@ -127,7 +126,7 @@ impl CogTileProvider {
 
         if req.tile.z() < cog.tile_info().min_zoom {
             // Below the min zoom level requires a warp instead of direct tile read
-            let arrays = tileio::read_multiband_cog_tile_warped(&meta.path, req, bands)?;
+            let arrays = WarpingTileProvider::read_multiband_cog_tile_warped(&meta.path, req, bands)?;
             check_cancelled(&cancelled)?;
             return Ok(arrays);
         }
@@ -293,9 +292,8 @@ impl CogTileProvider {
 }
 
 impl TileProvider for CogTileProvider {
-    fn extent_value_range(&self, layer_id: LayerId, extent: LatLonBounds, _zoom: Option<i32>) -> Result<Range<f64>> {
-        let meta = self.layer_ref(layer_id)?;
-        tileio::detect_raster_range(&meta.path, meta.band_nr.unwrap_or(1), extent)
+    fn extent_value_range(&self, layer_id: LayerId, extent: LatLonBounds, zoom: Option<i32>) -> Result<Range<f64>> {
+        WarpingTileProvider::value_range_for_extent(self.layer_ref(layer_id)?, extent, zoom)
     }
 
     fn get_raster_value(&self, layer_id: LayerId, coord: Coordinate, dpi_ratio: u8) -> Result<Option<f32>> {
@@ -340,7 +338,7 @@ impl TileProvider for CogTileProvider {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gdal"))]
 mod tests {
     use super::*;
 

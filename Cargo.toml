@@ -1,29 +1,5 @@
-[package]
-name = "infra-rs"
-edition = "2024"
-rust-version = "1.100"
-
-[package.metadata.vcpkg]
-dependencies = [
-  "proj[core,embed-data]",
-  "gdal[core,netcdf,zstd,expat,lerc]",
-  "hdf5[core,zlib]",
-  "netcdf-c[core,netcdf-4]",
-  "tiff[core,lzma,zstd,lerc]",
-]  # needed to run the geo tests
-git = "https://github.com/microsoft/vcpkg"
-overlay-triplets-path = "vcpkg-overlay/triplets"
-rev = "66c0373"
-
-[package.metadata.vcpkg.target]
-# aarch64-apple-darwin = { triplet = "arm64-osx-debugsymbols" }
-# x86_64-pc-windows-msvc = { triplet = "x64-windows-static-debugsymbols" }
-x86_64-unknown-linux-gnu = { triplet = "x64-linux-release" }
-aarch64-apple-darwin = { triplet = "arm64-osx-release" }
-x86_64-apple-darwin = { triplet = "x64-osx-release" }
-x86_64-pc-windows-msvc = { triplet = "x64-windows-static-release" }
-
 [workspace]
+resolver = "3"
 package.version = "2026.10.29"
 package.edition = "2024"
 package.rust-version = "1.100"
@@ -49,27 +25,6 @@ default-members = [
   "crates/tiler",
 ]
 
-[dependencies]
-geo = { path = "./crates/geo" }
-inf = { path = "./crates/inf" }
-pyo3 = { version = "*", optional = true }
-sqlite = { path = "./crates/sqlite", optional = true }
-tiler = { path = "./crates/tiler", optional = true }
-tileserver = { path = "./tools/tileserver", optional = true }
-
-[features]
-default = ["cog", "gdal-static", "serde", "sqlite"]
-
-arrow = ["geo/arrow"]
-cog = ["geo/deflate", "geo/raster-io-geotiff"]
-gdal = ["geo/gdal"]
-gdal-static = ["gdal", "geo/gdal-static"]
-python = ["pyo3/auto-initialize"]
-serde = ["inf/serde"]
-sqlite = ["dep:sqlite"]
-tiler = ["dep:tiler"]
-tui = ["tileserver/tui"]
-vector = ["geo/vector-io", "geo/vector-io-csv", "geo/vector-io-xlsx"]
 
 [patch.crates-io]
 # GDAL 3.13 renamed GDT_Byte; use the upstream compatibility fix until released.

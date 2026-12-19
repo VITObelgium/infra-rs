@@ -2,6 +2,9 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum Error {
+    #[cfg(feature = "terrio")]
+    #[error("Terrio error: {0}")]
+    TerrioError(#[from] terrio::Error),
     #[error("Glob pattern error: {0}")]
     GlobPatternError(#[from] glob::PatternError),
     #[error("Glob error: {0}")]

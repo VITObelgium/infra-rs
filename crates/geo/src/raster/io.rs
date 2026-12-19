@@ -1,8 +1,8 @@
-//! Contains low-level functions to read and write raster data using the GDAL library.
+//! Contains low-level functions to read and write raster data using the configured raster backends.
 //! These functions should only be used for specific use-cases.
 //! For general use, the [`crate::Array`] and [`crate::raster::RasterReadWrite`] traits should be used.
 
-#[cfg(any(feature = "gdal", feature = "raster-io-geotiff"))]
+#[cfg(any(feature = "terrio", feature = "gdal"))]
 use crate::raster::formats::{self, RasterFormat as _};
 use crate::{
     ArrayDataType, ArrayMetadata, ArrayNum, Error, GeoReference, RasterSize, Result,
@@ -46,41 +46,10 @@ pub fn write_raster_band_as<TStore: ArrayNum, T: ArrayNum>(
 pub fn write_raster_band<T: ArrayNum>(
     path: impl AsRef<Path>,
     georef: &GeoReference,
-    _data: &[T],
+    data: &[T],
     options: WriteRasterOptions,
 ) -> Result<()> {
-    validate_nodata_for_data_type(T::TYPE, georef.nodata()).map_err(|message| Error::InvalidArgument(message.into()))?;
-
-    let format = match &options {
-        WriteRasterOptions::GeoTiff(_) => RasterFileFormat::GeoTiff,
-        WriteRasterOptions::NetCdf(_) => RasterFileFormat::Netcdf,
-        WriteRasterOptions::Default => RasterFileFormat::guess_from_path(path.as_ref()),
-    };
-
-    if format == RasterFileFormat::GeoTiff {
-        cfg_if::cfg_if! {
-            if #[cfg(feature = "gdal")] {
-                return formats::gdal::GdalRasterIO::write_band::<T>(path, georef, _data, options);
-            } else if #[cfg(feature = "raster-io-geotiff")] {
-                return formats::geotiff::GeotiffRasterIO::write_band::<T>(path, georef, _data, options);
-            } else {
-                return Err(Error::Runtime(
-                    "GeoTiff format support not compiled in".into()
-                ));
-            }
-        }
-    };
-
-    cfg_if::cfg_if! {
-        if #[cfg(feature = "gdal")] {
-            formats::gdal::GdalRasterIO::write_band::<T>(path, georef, _data, options)
-        } else {
-            Err(Error::Runtime(format!(
-                "Unsupported raster file type for writing: {}",
-                path.as_ref().display()
-            )))
-        }
-    }
+    write_raster_bands(path, &[(georef, data)], options)
 }
 
 /// Write raw raster bands to one file, in the order supplied.
@@ -89,8 +58,20 @@ pub fn write_raster_band<T: ArrayNum>(
 /// and geotransforms. Each buffer must contain one value per cell. Nodata and scale/offset
 /// metadata are copied per band without transforming the samples, subject to the output
 /// format's limitations (for example, GeoTIFF stores a shared nodata value).
-/// Multiple bands require the `gdal` feature; a single band uses the ordinary raster writer.
+/// Uses GDAL when available, otherwise Terrio. Terrio NetCDF requires shared nodata and unscaled bands.
 pub fn write_raster_bands<T: ArrayNum>(path: impl AsRef<Path>, bands: &[(&GeoReference, &[T])], options: WriteRasterOptions) -> Result<()> {
+    validate_bands(bands)?;
+    cfg_select! {
+        feature = "gdal" => formats::gdal::write_raster_bands(path, bands, options),
+        feature = "terrio" => formats::terrio::write_raster_bands(path.as_ref(), bands, options),
+        _ => {
+            let _ = (path, options);
+            Err(Error::Runtime("Raster writing requires the gdal or terrio feature".into()))
+        }
+    }
+}
+
+pub(super) fn validate_bands<T: ArrayNum>(bands: &[(&GeoReference, &[T])]) -> Result<()> {
     let Some(&(first, _)) = bands.first() else {
         return Err(Error::InvalidArgument("At least one raster band is required".into()));
     };
@@ -101,11 +82,13 @@ pub fn write_raster_bands<T: ArrayNum>(path: impl AsRef<Path>, bands: &[(&GeoRef
         if size.rows.count() <= 0 || size.cols.count() <= 0 {
             return Err(Error::InvalidArgument(format!("Band {band}: raster dimensions must be positive")));
         }
+
         if size != first.raster_size() || georef.projection() != first.projection() || georef.geo_transform() != first.geo_transform() {
             return Err(Error::InvalidArgument(format!(
                 "Band {band}: raster size, projection and geotransform must match the first band"
             )));
         }
+
         let cell_count = (size.rows.count() as usize)
             .checked_mul(size.cols.count() as usize)
             .ok_or_else(|| Error::InvalidArgument(format!("Band {band}: raster dimensions are too large")))?;
@@ -119,15 +102,7 @@ pub fn write_raster_bands<T: ArrayNum>(path: impl AsRef<Path>, bands: &[(&GeoRef
             .map_err(|message| Error::InvalidArgument(format!("Band {band}: {message}")))?;
     }
 
-    if let [(georef, data)] = bands {
-        return write_raster_band(path, georef, data, options);
-    }
-
-    #[cfg(feature = "gdal")]
-    return formats::gdal::write_raster_bands(path, bands, options);
-
-    #[cfg(not(feature = "gdal"))]
-    Err(Error::Runtime("Multiband raster writing requires the gdal feature".into()))
+    Ok(())
 }
 
 fn validate_nodata_for_data_type(data_type: ArrayDataType, nodata: Option<f64>) -> std::result::Result<(), &'static str> {
@@ -360,72 +335,41 @@ fn create_raster_impl_with_options_for_format(
     format: FormatProvider,
 ) -> Result<Box<dyn RasterFormatDyn>> {
     match format {
-        FormatProvider::GeoTiff => {
-            #[cfg(feature = "raster-io-geotiff")]
-            {
-                use crate::raster::formats::RasterFormat as _;
-                Ok(Box::new(formats::geotiff::GeotiffRasterIO::open_read_only_with_options(
-                    _path.as_ref(),
-                    _options,
-                )?))
-            }
-            #[cfg(not(feature = "raster-io-geotiff"))]
-            {
-                #[cfg(feature = "gdal")]
-                {
-                    Ok(Box::new(formats::gdal::GdalRasterIO::open_read_only_with_options(
-                        _path.as_ref(),
-                        _options,
-                    )?))
-                }
-                #[cfg(not(feature = "gdal"))]
-                {
-                    Err(Error::Runtime("GeoTiff format support not compiled in".to_string()))
-                }
-            }
-        }
-        FormatProvider::Gdal => {
-            #[cfg(feature = "gdal")]
-            {
-                use crate::raster::formats::RasterFormat as _;
-
-                Ok(Box::new(formats::gdal::GdalRasterIO::open_read_only_with_options(
-                    _path.as_ref(),
-                    _options,
-                )?))
-            }
-            #[cfg(not(feature = "gdal"))]
-            {
-                Err(Error::Runtime("GDAL format support not compiled in".to_string()))
-            }
-        }
+        FormatProvider::Terrio => cfg_select! {
+            feature = "terrio" => Ok(Box::new(formats::terrio::TerrioRasterIO::open_read_only_with_options(_path, _options)?)),
+            _ => Err(Error::Runtime("Terrio format support not compiled in".into())),
+        },
+        FormatProvider::Gdal => cfg_select! {
+            feature = "gdal" => Ok(Box::new(formats::gdal::GdalRasterIO::open_read_only_with_options(_path, _options)?)),
+            _ => Err(Error::Runtime("GDAL format support not compiled in".into())),
+        },
     }
 }
 
-fn create_raster_impl_with_options(path: impl AsRef<Path>, _options: &RasterOpenOptions) -> Result<Box<dyn RasterFormatDyn>> {
-    match RasterFileFormat::guess_from_path(path.as_ref()) {
-        #[cfg(all(feature = "raster-io-geotiff", not(feature = "gdal")))]
-        RasterFileFormat::GeoTiff => Ok(Box::new(formats::geotiff::GeotiffRasterIO::open_read_only_with_options(
-            path.as_ref(),
-            _options,
-        )?)),
-        #[cfg(feature = "gdal")]
-        RasterFileFormat::ArcAscii
-        | RasterFileFormat::Gif
-        | RasterFileFormat::GeoTiff
-        | RasterFileFormat::Png
-        | RasterFileFormat::PcRaster
+fn create_raster_impl_with_options(path: impl AsRef<Path>, options: &RasterOpenOptions) -> Result<Box<dyn RasterFormatDyn>> {
+    let path = path.as_ref();
+    let provider = match RasterFileFormat::guess_from_path(path) {
+        RasterFileFormat::GeoTiff
         | RasterFileFormat::Netcdf
+        | RasterFileFormat::Vrt
         | RasterFileFormat::MBTiles
+        | RasterFileFormat::ArcAscii
+        | RasterFileFormat::Png => cfg_select! {
+            feature = "gdal" => Some(FormatProvider::Gdal),
+            feature = "terrio" => Some(FormatProvider::Terrio),
+            _ => None,
+        },
+        #[cfg(feature = "gdal")]
+        RasterFileFormat::Gif
+        | RasterFileFormat::PcRaster
         | RasterFileFormat::GeoPackage
         | RasterFileFormat::Grib
-        | RasterFileFormat::Postgis
-        | RasterFileFormat::Vrt => Ok(Box::new(formats::gdal::GdalRasterIO::open_read_only_with_options(
-            path.as_ref(),
-            _options,
-        )?)),
-        _ => Err(Error::Runtime(format!("Unsupported raster file type: {}", path.as_ref().display()))),
-    }
+        | RasterFileFormat::Postgis => Some(FormatProvider::Gdal),
+        _ => None,
+    };
+
+    let provider = provider.ok_or_else(|| Error::Runtime(format!("Unsupported raster file type: {}", path.display())))?;
+    create_raster_impl_with_options_for_format(path, options, provider)
 }
 
 fn cast_into_array<TSrc: ArrayNum, TDest: ArrayNum>(src: &[TSrc], dst: &mut [TDest], nodata: TDest) {
@@ -459,11 +403,11 @@ mod tests {
     use crate::crs;
     use path_macro::path;
 
-    #[cfg(all(feature = "raster-io-geotiff", feature = "gdal"))]
+    #[cfg(all(feature = "terrio", feature = "gdal"))]
     use std::path::Path;
 
     use crate::ArrayDataType;
-    #[cfg(all(feature = "raster-io-geotiff", feature = "gdal"))]
+    #[cfg(all(feature = "terrio", feature = "gdal"))]
     use crate::GeoReference;
 
     use crate::raster::RasterReadWrite as _;
@@ -473,7 +417,7 @@ mod tests {
 
     use super::*;
 
-    #[cfg(any(feature = "gdal", all(feature = "raster-io-geotiff", feature = "proj4rs")))]
+    #[cfg(any(feature = "gdal", all(feature = "terrio", feature = "proj4rs")))]
     #[test]
     fn projection_info_projected_31370() {
         let path = path!(env!("CARGO_MANIFEST_DIR") / ".." / ".." / "tests" / "data" / "epsg31370.tif");
@@ -485,7 +429,7 @@ mod tests {
         assert_eq!(meta.projection_frienly_name(), "EPSG:31370");
     }
 
-    #[cfg(any(feature = "gdal", all(feature = "raster-io-geotiff", feature = "proj4rs")))]
+    #[cfg(any(feature = "gdal", all(feature = "terrio", feature = "proj4rs")))]
     #[test]
     fn projection_info_projected_3857() {
         let path = path!(env!("CARGO_MANIFEST_DIR") / ".." / ".." / "tests" / "data" / "epsg3857.tif");
@@ -507,23 +451,23 @@ mod tests {
         ]
     }
 
-    #[cfg(all(feature = "raster-io-geotiff", feature = "gdal"))]
-    fn compare_geotiff_vs_gdal_read(
+    #[cfg(all(feature = "terrio", feature = "gdal"))]
+    fn compare_terrio_vs_gdal_read(
         input: &Path,
         band_index: usize,
         geo_reference: Option<&GeoReference>,
         data_type: ArrayDataType,
     ) -> Result<()> {
         let mut gdal_reader = RasterIO::open_read_only_force_format(input, FormatProvider::Gdal)?;
-        let mut gtif_reader = RasterIO::open_read_only_force_format(input, FormatProvider::GeoTiff)?;
+        let mut terrio_reader = RasterIO::open_read_only_force_format(input, FormatProvider::Terrio)?;
 
-        assert_eq!(gdal_reader.band_count()?, gtif_reader.band_count()?);
-        assert_eq!(gdal_reader.raster_size()?, gtif_reader.raster_size()?);
-        assert_eq!(gdal_reader.data_type(band_index)?, gtif_reader.data_type(band_index)?);
-        assert_eq!(gdal_reader.overview_count(band_index)?, gtif_reader.overview_count(band_index)?);
+        assert_eq!(gdal_reader.band_count()?, terrio_reader.band_count()?);
+        assert_eq!(gdal_reader.raster_size()?, terrio_reader.raster_size()?);
+        assert_eq!(gdal_reader.data_type(band_index)?, terrio_reader.data_type(band_index)?);
+        assert_eq!(gdal_reader.overview_count(band_index)?, terrio_reader.overview_count(band_index)?);
         assert_eq!(
             gdal_reader.georeference(band_index)?.geo_transform(),
-            gtif_reader.georeference(band_index)?.geo_transform()
+            terrio_reader.georeference(band_index)?.geo_transform()
         );
 
         let geo_ref = match geo_reference {
@@ -532,9 +476,10 @@ mod tests {
         };
 
         let mut gdal_region_data = AlignedVecUnderConstruction::<u8>::new(geo_ref.raster_size().cell_count() * data_type.bytes() as usize);
-        let mut gtif_region_data = AlignedVecUnderConstruction::<u8>::new(geo_ref.raster_size().cell_count() * data_type.bytes() as usize);
+        let mut terrio_region_data =
+            AlignedVecUnderConstruction::<u8>::new(geo_ref.raster_size().cell_count() * data_type.bytes() as usize);
 
-        let (gdal_geo, gtif_geo) = if let Some(geo_reference) = geo_reference {
+        let (gdal_geo, terrio_geo) = if let Some(geo_reference) = geo_reference {
             (
                 gdal_reader.read_raster_band_region_into_byte_buffer(
                     band_index,
@@ -542,45 +487,47 @@ mod tests {
                     data_type,
                     gdal_region_data.as_uninit_slice_mut(),
                 )?,
-                gtif_reader.read_raster_band_region_into_byte_buffer(
+                terrio_reader.read_raster_band_region_into_byte_buffer(
                     band_index,
                     geo_reference,
                     data_type,
-                    gtif_region_data.as_uninit_slice_mut(),
+                    terrio_region_data.as_uninit_slice_mut(),
                 )?,
             )
         } else {
             // Read the full raster band
             (
                 gdal_reader.read_raster_band_into_byte_buffer(band_index, data_type, gdal_region_data.as_uninit_slice_mut())?,
-                gtif_reader.read_raster_band_into_byte_buffer(band_index, data_type, gtif_region_data.as_uninit_slice_mut())?,
+                terrio_reader.read_raster_band_into_byte_buffer(band_index, data_type, terrio_region_data.as_uninit_slice_mut())?,
             )
         };
 
         // Validate GDAL region reading results
-        assert_eq!(gdal_geo.raster_size(), gtif_geo.raster_size());
-        assert_eq!(gdal_geo.projected_epsg(), gtif_geo.projected_epsg());
-        assert_eq!(gdal_geo.geo_transform(), gtif_geo.geo_transform());
-        assert_eq!(gdal_geo.nodata(), gtif_geo.nodata());
-        assert_eq!(unsafe { gdal_region_data.assume_init() }, unsafe { gtif_region_data.assume_init() });
+        assert_eq!(gdal_geo.raster_size(), terrio_geo.raster_size());
+        assert_eq!(gdal_geo.projected_epsg(), terrio_geo.projected_epsg());
+        assert_eq!(gdal_geo.geo_transform(), terrio_geo.geo_transform());
+        assert_eq!(gdal_geo.nodata(), terrio_geo.nodata());
+        assert_eq!(unsafe { gdal_region_data.assume_init() }, unsafe {
+            terrio_region_data.assume_init()
+        });
 
         Ok(())
     }
 
     #[test]
-    #[cfg(all(feature = "raster-io-geotiff", feature = "gdal"))]
-    fn compare_geotiff_gdal_read() -> Result<()> {
+    #[cfg(all(feature = "terrio", feature = "gdal"))]
+    fn compare_terrio_gdal_read() -> Result<()> {
         for (input_file, data_type) in test_input_files() {
             let input = crate::testutils::workspace_test_data_dir().join(input_file);
             let band_index = 1;
-            compare_geotiff_vs_gdal_read(&input, band_index, None, data_type)?;
+            compare_terrio_vs_gdal_read(&input, band_index, None, data_type)?;
         }
 
         Ok(())
     }
 
     #[test]
-    #[cfg(all(feature = "raster-io-geotiff", feature = "gdal"))]
+    #[cfg(all(feature = "terrio", feature = "gdal"))]
     fn compare_tiled_geotiff_gdal_read_region_within_extent() -> Result<()> {
         use crate::Point;
 
@@ -607,14 +554,14 @@ mod tests {
                 full_georef.scale(),
             );
 
-            compare_geotiff_vs_gdal_read(&input, band_index, Some(&region_georef), data_type)?;
+            compare_terrio_vs_gdal_read(&input, band_index, Some(&region_georef), data_type)?;
         }
 
         Ok(())
     }
 
     #[test]
-    #[cfg(all(feature = "raster-io-geotiff", feature = "gdal"))]
+    #[cfg(all(feature = "terrio", feature = "gdal"))]
     fn compare_tiled_geotiff_gdal_read_region_outside_extent_top_left() -> Result<()> {
         for (input_file, data_type) in test_input_files() {
             let band_index = 1;
@@ -637,14 +584,14 @@ mod tests {
                 full_georef.scale(),
             );
 
-            compare_geotiff_vs_gdal_read(&input, band_index, Some(&region_georef), data_type)?;
+            compare_terrio_vs_gdal_read(&input, band_index, Some(&region_georef), data_type)?;
         }
 
         Ok(())
     }
 
     #[test]
-    #[cfg(all(feature = "raster-io-geotiff", feature = "gdal"))]
+    #[cfg(all(feature = "terrio", feature = "gdal"))]
     fn compare_tiled_geotiff_gdal_read_region_outside_extent_bottom_right() -> Result<()> {
         for (input_file, data_type) in test_input_files() {
             let band_index = 1;
@@ -667,13 +614,13 @@ mod tests {
                 full_georef.scale(),
             );
 
-            compare_geotiff_vs_gdal_read(&input, band_index, Some(&region_georef), data_type)?;
+            compare_terrio_vs_gdal_read(&input, band_index, Some(&region_georef), data_type)?;
         }
         Ok(())
     }
 
     #[test]
-    #[cfg(all(feature = "raster-io-geotiff", feature = "gdal"))]
+    #[cfg(all(feature = "terrio", feature = "gdal"))]
     fn compare_tiled_geotiff_gdal_read_region_larger_then_raster() -> Result<()> {
         for (input_file, data_type) in test_input_files() {
             let band_index = 1;
@@ -696,22 +643,22 @@ mod tests {
                 full_georef.scale(),
             );
 
-            compare_geotiff_vs_gdal_read(&input, band_index, Some(&region_georef), data_type)?;
+            compare_terrio_vs_gdal_read(&input, band_index, Some(&region_georef), data_type)?;
         }
         Ok(())
     }
 
     #[test_log::test]
-    #[cfg(all(feature = "raster-io-geotiff", feature = "gdal"))]
+    #[cfg(all(feature = "terrio", feature = "gdal"))]
     fn read_raster_no_srs() -> Result<()> {
         use crate::raster::{formats::FormatProvider, io};
 
         let input = crate::testutils::geo_test_data_dir().join("reference/clusteridwithobstacles.tif");
 
-        let mut geotiff = io::RasterIO::open_read_only_force_format(&input, FormatProvider::GeoTiff)?;
-        let gtif_raster = {
+        let mut terrio = io::RasterIO::open_read_only_force_format(&input, FormatProvider::Terrio)?;
+        let terrio_raster = {
             use crate::{ArrayInterop, raster::DenseRaster};
-            let (geo_ref, vec) = geotiff.read_raster_band::<f32>(1)?;
+            let (geo_ref, vec) = terrio.read_raster_band::<f32>(1)?;
             DenseRaster::new_init_nodata(geo_ref, vec)?
         };
 
@@ -722,22 +669,22 @@ mod tests {
             DenseRaster::new_init_nodata(geo_ref, vec)?
         };
 
-        assert_eq!(gtif_raster, gdal_raster);
+        assert_eq!(terrio_raster, gdal_raster);
 
         Ok(())
     }
 
     #[test_log::test]
-    #[cfg(all(feature = "raster-io-geotiff", feature = "gdal"))]
+    #[cfg(all(feature = "terrio", feature = "gdal"))]
     fn read_raster_with_different_data_type() -> Result<()> {
         use crate::raster::{formats::FormatProvider, io};
 
         let input = crate::testutils::geo_test_data_dir().join("reference/clusteridwithobstacles.tif");
 
-        let mut geotiff = io::RasterIO::open_read_only_force_format(&input, FormatProvider::GeoTiff)?;
-        let gtif_raster = {
+        let mut terrio = io::RasterIO::open_read_only_force_format(&input, FormatProvider::Terrio)?;
+        let terrio_raster = {
             use crate::{ArrayInterop, raster::DenseRaster};
-            let (geo_ref, vec) = geotiff.read_raster_band::<f32>(1)?;
+            let (geo_ref, vec) = terrio.read_raster_band::<f32>(1)?;
             DenseRaster::new_init_nodata(geo_ref, vec)?
         };
 
@@ -748,7 +695,7 @@ mod tests {
             DenseRaster::new_init_nodata(geo_ref, vec)?
         };
 
-        assert_eq!(gtif_raster, gdal_raster);
+        assert_eq!(terrio_raster, gdal_raster);
 
         Ok(())
     }

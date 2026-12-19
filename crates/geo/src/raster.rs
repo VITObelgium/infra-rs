@@ -79,6 +79,32 @@ pub struct GeoTiffWriteOptions {
     pub sparse_ok: bool,
 }
 
+#[cfg(any(feature = "gdal", feature = "terrio"))]
+impl GeoTiffWriteOptions {
+    fn creation_options(&self) -> [(&'static str, &'static str); 4] {
+        let compression = match self.compression {
+            Some(Compression::Lzw) => "LZW",
+            Some(Compression::Zstd) => "ZSTD",
+            Some(Compression::Deflate) => "DEFLATE",
+            Some(Compression::Lerc) => "LERC",
+            Some(Compression::LercDeflate) => "LERC_DEFLATE",
+            Some(Compression::LercZstd) => "LERC_ZSTD",
+            None => "NONE",
+        };
+        let predictor = match self.predictor {
+            None => "1",
+            Some(Predictor::Horizontal) => "2",
+            Some(Predictor::FloatingPoint) => "3",
+        };
+        [
+            ("TILED", if self.chunk_type == TiffChunkType::Tiled { "YES" } else { "NO" }),
+            ("COMPRESS", compression),
+            ("PREDICTOR", predictor),
+            ("SPARSE_OK", if self.sparse_ok { "TRUE" } else { "FALSE" }),
+        ]
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct NetcdfWriteOptions {
     /// Store rows bottom-up when true; defaults to false for top-down storage.
@@ -90,7 +116,7 @@ pub enum WriteRasterOptions {
     Default,
     /// Write the raster with the provided options
     GeoTiff(GeoTiffWriteOptions),
-    /// Write `NetCDF` with explicit row storage order (requires the `gdal` feature).
+    /// Write `NetCDF` with explicit row storage order. Terrio only supports bottom-up storage.
     NetCdf(NetcdfWriteOptions),
 }
 

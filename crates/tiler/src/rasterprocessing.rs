@@ -28,7 +28,7 @@ fn read_pixel_from_file(raster: &mut RasterIO, band_nr: usize, coord: Point<f64>
 
     let (_meta, data) = raster.read_raster_band_region::<f32>(band_nr, &meta)?;
     let pixel = data[0];
-    if Some(f64::from(pixel)) == meta.nodata() {
+    if pixel.is_nan() || Some(pixel) == meta.nodata().map(|value| value as f32) {
         return Ok(None);
     }
 
@@ -103,6 +103,7 @@ pub fn source_type_for_path(path: &std::path::Path) -> LayerSourceType {
         RasterFileFormat::MBTiles => LayerSourceType::Mbtiles,
         RasterFileFormat::GeoPackage => LayerSourceType::GeoPackage,
         RasterFileFormat::Netcdf => LayerSourceType::Netcdf,
+        RasterFileFormat::Vrt => LayerSourceType::Vrt,
         _ => LayerSourceType::Unknown,
     }
 }

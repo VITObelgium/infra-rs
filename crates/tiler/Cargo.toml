@@ -10,20 +10,21 @@ x86_64-apple-darwin = { dependencies = ["hdf5[core, threadsafe]"] }
 x86_64-unknown-linux-gnu = { dependencies = ["hdf5[core, threadsafe]"] }
 
 [dependencies]
-gdal = "0.19"
-geo = { path = "../geo", features = ["gdal", "raster-io-geotiff", "serde"] }
-geo-types = "0.7"
+gdal = { version = "0.19", optional = true }
+geo = { path = "../geo", default-features = false, features = ["serde"] }
+geo-types = { version = "0.7", optional = true }
 geozero = { version = "0.15", optional = true }
 inf = { path = "../inf", features = ["serde"] }
 log = "0.4"
 mvt = { version = "0.15", optional = true }
 num = "0.4"
-png = "0.18"
+png = { version = "0.18", optional = true }
 raster-tile = { path = "../raster-tile" }
 serde = { version = "1.0", features = ["derive"], optional = true }
 serde_json = { version = "1.0", optional = true }
 specta = { version = "=2.0.0-rc.28", features = ["derive"], optional = true }
-sqlite = { path = "../sqlite" }
+sqlite = { path = "../sqlite", optional = true }
+terrio = { version = "0.15", default-features = false, features = ["geotiff", "netcdf-hdf5", "lerc"], optional = true }
 thiserror = "2.0"
 
 [dev-dependencies]
@@ -35,8 +36,19 @@ tempfile = "3"
 test-log = "0.2"
 
 [features]
+default = ["gdal"]
+gdal = ["dep:gdal", "dep:geo-types", "dep:png", "dep:sqlite", "geo/default"]
+terrio = ["dep:png", "dep:terrio", "dep:sqlite", "geo/raster-io-geotiff", "geo/terrio", "geo/proj4rs"]
 
 serde = ["dep:serde", "dep:serde_json", "inf/serde"]
 slow_tests = []
 specta = ["dep:specta", "geo/specta", "inf/specta"]
-vector-tiles = ["dep:geozero", "dep:mvt", "geo/vector-processing"]
+vector-tiles = ["gdal", "dep:geozero", "dep:mvt", "geo/vector-processing"]
+
+[[test]]
+name = "cog_multiband"
+required-features = ["gdal"]
+
+[[test]]
+name = "raster_scale_metadata"
+required-features = ["gdal"]

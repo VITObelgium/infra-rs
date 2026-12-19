@@ -1,6 +1,8 @@
 use geo::{Coordinate, LatLonBounds, Tile};
 use inf::Legend;
-use std::{ops::Range, sync::atomic::AtomicU64};
+use std::ops::Range;
+#[cfg(any(feature = "gdal", feature = "terrio"))]
+use std::sync::atomic::AtomicU64;
 
 use crate::{
     Result, TileFormat,
@@ -41,8 +43,10 @@ pub trait TileProvider {
     fn get_tile_color_mapped(&self, id: LayerId, req: &ColorMappedTileRequest) -> Result<TileData>;
 }
 
+#[cfg(any(feature = "gdal", feature = "terrio"))]
 static LAYER_ID: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(any(feature = "gdal", feature = "terrio"))]
 pub fn unique_layer_id() -> LayerId {
     LayerId::from(LAYER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
 }

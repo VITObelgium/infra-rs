@@ -5,6 +5,7 @@ use std::{
     str::FromStr,
 };
 
+use crate::rasterprocessing::raster_pixel;
 use geo::ArrayDataType;
 use geo::{Coordinate, LatLonBounds, Tile, crs};
 use mbtilesdb::MbtilesDb;
@@ -12,7 +13,6 @@ use mbtilesdb::MbtilesDb;
 use crate::{
     Error, PixelFormat, Result, TileProvider,
     layermetadata::{LayerId, LayerMetadata, LayerSourceType},
-    rasterprocessing::raster_pixel,
     tiledata::TileData,
     tileformat::TileFormat,
     tileprovider::{ColorMappedTileRequest, TileRequest, unique_layer_id},
@@ -96,8 +96,8 @@ impl MbtilesTileProvider {
         Err(Error::Runtime("Extent value range not supported for vector tiles".to_string()))
     }
 
-    pub fn raster_pixel(_meta: &LayerMetadata, _coord: Coordinate) -> Result<Option<f32>> {
-        Err(Error::Runtime("Raster pixel not supported for vector tiles".to_string()))
+    pub fn raster_pixel(meta: &LayerMetadata, coord: Coordinate) -> Result<Option<f32>> {
+        raster_pixel(&meta.path, 1, coord, Some(&meta.name))
     }
 }
 
@@ -107,12 +107,7 @@ impl TileProvider for MbtilesTileProvider {
     }
 
     fn get_raster_value(&self, _layer_id: LayerId, coord: Coordinate, _dpi_ratio: u8) -> Result<Option<f32>> {
-        raster_pixel(
-            &self.db_path,
-            1,
-            Coordinate::from(crs::lat_lon_to_web_mercator(coord)),
-            Some(self.meta.name.as_str()),
-        )
+        Self::raster_pixel(&self.meta, coord)
     }
 
     fn get_tile(&self, _layer_id: LayerId, req: &TileRequest) -> Result<TileData> {

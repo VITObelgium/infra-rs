@@ -11,7 +11,7 @@ use crate::{
     ArrayDataType, ArrayNum, Columns, Error, GeoReference, Nodata, RasterScale, RasterSize, Result, Rows,
     gdalinterop::{FALSE, check_pointer, check_rc, create_output_directory_if_needed},
     raster::{
-        Compression, Predictor, TiffChunkType, WriteRasterOptions,
+        WriteRasterOptions,
         formats::{RasterFileFormat, RasterFormat, RasterFormatDyn, RasterOpenOptions},
         intersection::{CutOut, intersect_georeference},
         utils::{cast_uninit_byte_slice_mut, cast_uninit_slice_to_byte},
@@ -256,6 +256,9 @@ pub(crate) fn write_raster_bands<T: ArrayNum>(
     bands: &[(&GeoReference, &[T])],
     options: WriteRasterOptions,
 ) -> Result<()> {
+    if let [(georef, data)] = bands {
+        return GdalRasterIO::write_band::<T>(path, georef, data, options);
+    }
     let path = path.as_ref();
     create_output_directory_if_needed(path)?;
 
@@ -285,48 +288,11 @@ fn write_raster_options_to_gdal(options: WriteRasterOptions) -> Vec<String> {
         WriteRasterOptions::NetCdf(netcdf_opts) => {
             vec![format!("WRITE_BOTTOMUP={}", if netcdf_opts.write_bottom_up { "YES" } else { "NO" })]
         }
-        WriteRasterOptions::GeoTiff(tiff_opts) => {
-            let mut opts = Vec::default();
-            opts.push(format!(
-                "TILED={}",
-                match tiff_opts.chunk_type {
-                    TiffChunkType::Tiled => "YES",
-                    TiffChunkType::Striped => "NO",
-                }
-            ));
-
-            opts.push(format!(
-                "COMPRESS={}",
-                match tiff_opts.compression {
-                    Some(Compression::Lzw) => "LZW",
-                    Some(Compression::Zstd) => "ZSTD",
-                    Some(Compression::Deflate) => "DEFLATE",
-                    Some(Compression::Lerc) => "LERC",
-                    Some(Compression::LercDeflate) => "LERC_DEFLATE",
-                    Some(Compression::LercZstd) => "LERC_ZSTD",
-                    None => "NONE",
-                }
-            ));
-
-            opts.push(format!(
-                "PREDICTOR={}",
-                match tiff_opts.predictor {
-                    None => "1",
-                    Some(Predictor::Horizontal) => "2",
-                    Some(Predictor::FloatingPoint) => "3",
-                }
-            ));
-
-            opts.push(format!(
-                "SPARSE_OK={}",
-                match tiff_opts.sparse_ok {
-                    true => "TRUE",
-                    false => "FALSE",
-                }
-            ));
-
-            opts
-        }
+        WriteRasterOptions::GeoTiff(opts) => opts
+            .creation_options()
+            .into_iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect(),
     }
 }
 

@@ -14,10 +14,22 @@ rustdoc-args = ["--cfg", "docsrs"]
 # When 'proj' feature is enabled, it takes precedence over 'proj4rs'.
 
 [package.metadata.vcpkg]
-dependencies = ["gdal[core,geos,sqlite3]", "proj[core,embed-data]", "tiff[core,lzma,zip]"]
+dependencies = [
+  "gdal[core,geos,sqlite3,netcdf,zstd,expat,lerc]",
+  "proj[core,embed-data]",
+  "hdf5[core,zlib]",
+  "netcdf-c[core,netcdf-4]",
+  "tiff[core,lzma,zip,zstd,lerc]",
+]
+git = "https://github.com/microsoft/vcpkg"
+overlay-triplets-path = "vcpkg-overlay/triplets"
+rev = "66c0373"
 
 [package.metadata.vcpkg.target]
-x86_64-unknown-linux-gnu = { dependencies = ["gdal[core,geos,iconv,sqlite3]", "proj[core,embed-data]", "tiff[core,lzma,zip]"] }
+x86_64-unknown-linux-gnu = { triplet = "x64-linux-release", dependencies = ["gdal[core,geos,iconv,sqlite3,netcdf,zstd,expat,lerc]", "proj[core,embed-data]", "hdf5[core,zlib]", "netcdf-c[core,netcdf-4]", "tiff[core,lzma,zip,zstd,lerc]"] }
+aarch64-apple-darwin = { triplet = "arm64-osx-release" }
+x86_64-apple-darwin = { triplet = "x64-osx-release" }
+x86_64-pc-windows-msvc = { triplet = "x64-windows-static-release" }
 
 [[bench]]
 harness = false
@@ -60,6 +72,7 @@ ruzstd = { version = "0.9", optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
 
 specta = { version = "=2.0.0-rc.28", features = ["derive"], optional = true }
+terrio = { version = "0.15", default-features = false, features = ["geotiff", "netcdf-hdf5", "lerc", "tiles"], optional = true }
 thiserror = "2.0"
 tempfile = "3"
 tiff = { version = "0.11.3", default-features = false, optional = true }
@@ -98,6 +111,7 @@ deflate = ["dep:flate2"]
 derive = ["dep:vector_derive"]
 gdal = ["dep:bon", "dep:gdal", "dep:gdal-sys", "proj", "vector-io"]
 gdal-static = ["gdal"]
+terrio = ["dep:terrio"]
 polars = ["dep:polars", "vector-io"]
 proj = ["dep:proj"]
 proj4rs = ["dep:crs-definitions", "dep:proj4rs", "dep:proj4wkt"]

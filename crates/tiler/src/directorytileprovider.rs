@@ -3,19 +3,15 @@ use geo::raster::formats::RasterFileFormat;
 use geo::{Coordinate, LatLonBounds};
 use raster_tile::RasterTileCastIO;
 
-use crate::cogtileprovider::CogTileProvider;
-use crate::layermetadata::{LayerId, LayerMetadata, LayerSourceType};
-use crate::mbtilestileprovider::MbtilesTileProvider;
+use crate::layermetadata::{LayerId, LayerMetadata};
 use crate::tiledata::TileData;
 use crate::tileprovider::{ColorMappedTileRequest, TileRequest};
 use crate::tileproviderfactory::{TileProviderOptions, create_single_file_tile_provider};
-use crate::warpingtileprovider::WarpingTileProvider;
-use crate::{Error, Result, TileProvider, tilediff};
+use crate::{DynamicTileProvider, Error, Result, TileFormat, TileProvider, tilediff};
 use std::collections::HashMap;
 use std::ops::Range;
 
-/// Tile provider for a directory
-/// The provider will scan the directory (non-recursively) for supported raster files and provide them as layers
+/// Scans a directory non-recursively and exposes supported raster files as layers.
 #[derive(Clone)]
 pub struct DirectoryTileProvider {
     layers: HashMap<LayerId, LayerMetadata>,
@@ -66,56 +62,29 @@ impl DirectoryTileProvider {
     }
 
     pub fn extent_value_range_for_layer(layer: &LayerMetadata, extent: LatLonBounds, zoom: Option<i32>) -> Result<Range<f64>> {
-        match layer.source_format {
-            LayerSourceType::CloudOptimizedGeoTiff
-            | LayerSourceType::GeoTiff
-            | LayerSourceType::GeoPackage
-            | LayerSourceType::ArcAscii
-            | LayerSourceType::Netcdf => WarpingTileProvider::value_range_for_extent(layer, extent, zoom),
-            LayerSourceType::Mbtiles => MbtilesTileProvider::value_range_for_extent(layer, extent, zoom),
-            LayerSourceType::Unknown => Err(Error::Runtime("Unsupported source format".to_string())),
-        }
+        DynamicTileProvider::extent_value_range_for_layer(layer, extent, zoom)
     }
 
     pub fn get_raster_value_for_layer(layer: &LayerMetadata, coord: Coordinate, dpi_ratio: u8) -> Result<Option<f32>> {
-        match layer.source_format {
-            LayerSourceType::CloudOptimizedGeoTiff
-            | LayerSourceType::GeoTiff
-            | LayerSourceType::GeoPackage
-            | LayerSourceType::ArcAscii
-            | LayerSourceType::Netcdf => WarpingTileProvider::raster_pixel(layer, coord, dpi_ratio),
-            LayerSourceType::Mbtiles => MbtilesTileProvider::raster_pixel(layer, coord),
-            LayerSourceType::Unknown => Err(Error::Runtime("Unsupported source format".to_string())),
-        }
+        DynamicTileProvider::get_raster_value_for_layer(layer, coord, dpi_ratio)
     }
 
     pub fn get_tile_for_layer(layer: &LayerMetadata, tile_req: &TileRequest) -> Result<TileData> {
-        match layer.source_format {
-            LayerSourceType::CloudOptimizedGeoTiff => CogTileProvider::tile(layer, tile_req),
-            LayerSourceType::GeoTiff | LayerSourceType::GeoPackage | LayerSourceType::ArcAscii | LayerSourceType::Netcdf => {
-                WarpingTileProvider::tile(layer, tile_req)
-            }
-            LayerSourceType::Mbtiles => MbtilesTileProvider::tile(layer, tile_req.tile),
-            LayerSourceType::Unknown => Err(Error::Runtime("Unsupported source format".to_string())),
-        }
+        DynamicTileProvider::get_tile_for_layer(layer, tile_req)
     }
 
     pub fn get_tile_color_mapped_for_layer(layer: &LayerMetadata, tile_req: &ColorMappedTileRequest) -> Result<TileData> {
-        match layer.source_format {
-            LayerSourceType::CloudOptimizedGeoTiff => CogTileProvider::tile_color_mapped(layer, tile_req),
-            LayerSourceType::GeoTiff | LayerSourceType::GeoPackage | LayerSourceType::ArcAscii | LayerSourceType::Netcdf => {
-                WarpingTileProvider::color_mapped_tile(layer, tile_req)
-            }
-            LayerSourceType::Mbtiles => MbtilesTileProvider::tile(layer, tile_req.tile),
-            LayerSourceType::Unknown => Err(Error::Runtime("Unsupported source format".to_string())),
-        }
+        DynamicTileProvider::get_tile_color_mapped_for_layer(layer, tile_req)
     }
 
     pub fn diff_tile(layer1: &LayerMetadata, layer2: &LayerMetadata, tile_req: &TileRequest) -> Result<TileData> {
-        let tile1 = DenseArray::<f32>::from_raster_tile_bytes_with_cast(&Self::get_tile_for_layer(layer1, tile_req)?.data)?;
-        let tile2 = DenseArray::<f32>::from_raster_tile_bytes_with_cast(&Self::get_tile_for_layer(layer2, tile_req)?.data)?;
+        let mut raster_req = tile_req.clone();
+        raster_req.tile_format = TileFormat::RasterTile;
 
-        tilediff::diff_tiles(&tile1, &tile2, layer1.tile_format)
+        let tile1 = DenseArray::<f32>::from_raster_tile_bytes_with_cast(&Self::get_tile_for_layer(layer1, &raster_req)?.data)?;
+        let tile2 = DenseArray::<f32>::from_raster_tile_bytes_with_cast(&Self::get_tile_for_layer(layer2, &raster_req)?.data)?;
+
+        tilediff::diff_tiles(&tile1, &tile2, tile_req.tile_format)
     }
 }
 

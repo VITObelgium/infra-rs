@@ -11,10 +11,10 @@ serve_tiles_tui dir:
     cargo run -p tileserver --features=tui --release -- --tui --gis-dir {{ dir }}
 
 doc:
-    cargo doc --workspace --exclude=infra-rs --exclude=vector_derive --no-deps --features=geo/arrow,geo/deflate,geo/derive,geo/gdal,geo/gdal-static,geo/polars,geo/proj,geo/proj4rs,geo/python,geo/raster-io-geotiff,geo/rayon,geo/serde,geo/specta,geo/vector-io,geo/vector-io-csv,geo/vector-io-xlsx,geo/vector-processing,inf/bench,inf/serde,inf/specta,raster-tile/float_png,raster-tile/gdal,raster-tile/lz4,tiler/serde,tiler/slow_tests,tiler/specta,tiler/vector-tiles,tileserver/tui,tileserver/vector-diff
+    cargo doc --workspace --exclude=vector_derive --no-deps --features=geo/arrow,geo/deflate,geo/derive,geo/gdal,geo/gdal-static,geo/polars,geo/proj,geo/proj4rs,geo/python,geo/raster-io-geotiff,geo/rayon,geo/serde,geo/specta,geo/vector-io,geo/vector-io-csv,geo/vector-io-xlsx,geo/vector-processing,inf/bench,inf/serde,inf/specta,raster-tile/float_png,raster-tile/gdal,raster-tile/lz4,tiler/serde,tiler/slow_tests,tiler/specta,tiler/vector-tiles,tileserver/tui,tileserver/vector-diff
 
 docdeps:
-    cargo doc --workspace --exclude='infra-rs' --exclude='vector_derive' --all-features
+    cargo doc --workspace --exclude='vector_derive' --all-features
 
 [windows]
 build_debug:
@@ -36,7 +36,7 @@ build_nofeatures:
     cargo build --workspace --release --no-default-features
 
 build_allfeatures:
-    cargo build --workspace --release --features=serde,gdal-static,arrow,derive,vector,vector-processing,vector-io-xlsx,vector-io-csv,polars,proj4rs,tui,deflate
+    cargo build --workspace --release --features=serde,gdal-static,arrow,derive,vector-io,vector-processing,vector-io-xlsx,vector-io-csv,polars,proj4rs,tui,deflate
 
 [unix]
 verify_flake:
@@ -72,7 +72,7 @@ test_debug_py:
     cargo nextest run --profile ci --workspace --all-features
 
 test_release_py:
-    cargo nextest run --profile ci --workspace --features=serde,gdal,gdal-static,derive,vector,vector-io-xlsx,rayon,python --release
+    cargo nextest run --profile ci --workspace --features=serde,gdal,gdal-static,derive,vector-io,vector-io-csv,vector-io-xlsx,rayon,python --release
 
 test_integration:
     cargo nextest run --profile integration --release --no-capture --no-default-features --features=serde,gdal,gdal-static,derive,vector-io-xlsx,vector-io-csv,polars,rayon,proj4rs,deflate
@@ -86,7 +86,7 @@ build_ci: build_allfeatures
 test_ci: test_all
 
 miri:
-    @ {{ devenv_nightly }} 'set -o pipefail; cargo miri test --workspace --features=serde,gdal,gdal-static,arrow,derive,vector,vector-io-xlsx,vector-io-csv,polars,proj4rs'
+    @ {{ devenv_nightly }} 'set -o pipefail; cargo miri test --workspace --features=serde,gdal,gdal-static,arrow,derive,vector-io,vector-io-xlsx,vector-io-csv,polars,proj4rs'
 
 rasterbench:
     cargo bench --bench rasterops --package=geo

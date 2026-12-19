@@ -23,11 +23,7 @@ impl<T: ArrayNum, Metadata: ArrayMetadata> RasterReadWrite for DenseArray<T, Met
     }
 
     fn write(&mut self, path: impl AsRef<Path>) -> Result {
-        let georef = self.metadata().geo_reference();
-        self.restore_nodata(); // Ensure nodata values are restored to the metadata value before writing
-        raster::io::write_raster_band(path, &georef, self.as_slice(), WriteRasterOptions::Default)?;
-        self.init_nodata();
-        Ok(())
+        self.write_with_options(path, WriteRasterOptions::Default)
     }
 
     fn into_write(mut self, path: impl AsRef<Path>) -> Result {
@@ -37,8 +33,8 @@ impl<T: ArrayNum, Metadata: ArrayMetadata> RasterReadWrite for DenseArray<T, Met
     fn write_with_options(&mut self, path: impl AsRef<Path>, options: WriteRasterOptions) -> Result {
         let georef = self.metadata().geo_reference();
         self.restore_nodata(); // Ensure nodata values are restored to the metadata value before writing
-        raster::io::write_raster_band(path, &georef, self.as_slice(), options)?;
+        let result = raster::io::write_raster_band(path, &georef, self.as_slice(), options);
         self.init_nodata();
-        Ok(())
+        result
     }
 }

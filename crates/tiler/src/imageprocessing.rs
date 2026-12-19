@@ -1,8 +1,28 @@
 use crate::{Error, PixelFormat, Result, tiledata::TileData, tileformat::TileFormat};
-use geo::ArrayNum;
+use geo::{Array, ArrayMetadata, ArrayNum, DenseArray};
 use inf::{Color, Legend};
 use num::NumCast;
+use raster_tile::{CompressionAlgorithm, RasterTileIO};
 use std::io::BufWriter;
+
+pub fn encode_warped_tile<T: ArrayNum>(tile: &DenseArray<T>, format: TileFormat, legend: &Legend) -> Result<TileData> {
+    if tile.is_empty() {
+        return Ok(TileData::default());
+    }
+
+    let size = tile.metadata().size();
+    let (width, height) = (size.cols.count() as usize, size.rows.count() as usize);
+    match format {
+        TileFormat::Png => raw_tile_to_png_color_mapped(tile.as_ref(), width, height, Some(T::NODATA), legend),
+        TileFormat::FloatEncodedPng => raw_tile_to_float_encoded_png(tile.as_ref(), width, height, Some(T::NODATA)),
+        TileFormat::RasterTile => Ok(TileData::new(
+            TileFormat::RasterTile,
+            PixelFormat::Native,
+            tile.encode_raster_tile(CompressionAlgorithm::Lz4Block)?,
+        )),
+        _ => Err(Error::InvalidArgument("Invalid pixel format".to_string())),
+    }
+}
 
 /// Return a u8 slice to a vec of any type, only use this for structs that are #[repr(C)]
 /// Otherwise the slice will contain (uninitialized) padding bytes

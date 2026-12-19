@@ -1,20 +1,18 @@
 use geo::DenseArray;
 use geo::{Coordinate, LatLonBounds};
-use raster_tile::RasterTileCastIO;
 
-use crate::cogtileprovider::CogTileProvider;
-use crate::layermetadata::{LayerId, LayerMetadata, LayerSourceType};
-use crate::mbtilestileprovider::MbtilesTileProvider;
+use crate::layermetadata::{LayerId, LayerMetadata};
 use crate::tiledata::TileData;
 use crate::tileprovider::{ColorMappedTileRequest, TileRequest};
 use crate::tileproviderfactory::{TileProviderOptions, create_single_file_tile_provider};
-use crate::warpingtileprovider::WarpingTileProvider;
-use crate::{DirectoryTileProvider, Error, Result, TileProvider, tilediff};
+use crate::{DirectoryTileProvider, Error, LayerSourceType, Result, TileProvider, WarpingTileProvider};
+use crate::{cogtileprovider::CogTileProvider, mbtilestileprovider::MbtilesTileProvider};
 use std::collections::HashMap;
 use std::ops::Range;
 
-/// Tile provider that can be configured dynamically with raster files
-/// Starts empty and can be populated with raster files at runtime
+/// Tile provider that starts empty and can be populated with raster files at runtime.
+///
+/// Routes requests by layer source format.
 #[derive(Clone)]
 pub struct DynamicTileProvider {
     layers: HashMap<LayerId, LayerMetadata>,
@@ -42,7 +40,7 @@ impl DynamicTileProvider {
     pub fn add_dir(&mut self, input: &std::path::Path) -> Result<Vec<LayerMetadata>> {
         let dir_provider = DirectoryTileProvider::new(input, self.opts.clone())?;
         let dir_layers = dir_provider.layers();
-        dir_provider.layers().iter().for_each(|layer| {
+        dir_layers.iter().for_each(|layer| {
             self.layers.insert(layer.id, layer.clone());
         });
 
@@ -60,7 +58,7 @@ impl DynamicTileProvider {
 
         let provider = create_single_file_tile_provider(input, &self.opts)?;
         let layers = provider.layers();
-        provider.layers().iter().for_each(|layer| {
+        layers.iter().for_each(|layer| {
             self.layers.insert(layer.id, layer.clone());
         });
 
@@ -73,6 +71,7 @@ impl DynamicTileProvider {
             | LayerSourceType::GeoTiff
             | LayerSourceType::GeoPackage
             | LayerSourceType::ArcAscii
+            | LayerSourceType::Vrt
             | LayerSourceType::Netcdf => WarpingTileProvider::value_range_for_extent(layer, extent, zoom),
             LayerSourceType::Mbtiles => MbtilesTileProvider::value_range_for_extent(layer, extent, zoom),
             LayerSourceType::Unknown => Err(Error::Runtime("Unsupported source format".to_string())),
@@ -85,6 +84,7 @@ impl DynamicTileProvider {
             | LayerSourceType::GeoTiff
             | LayerSourceType::GeoPackage
             | LayerSourceType::ArcAscii
+            | LayerSourceType::Vrt
             | LayerSourceType::Netcdf => WarpingTileProvider::raster_pixel(layer, coord, dpi_ratio),
             LayerSourceType::Mbtiles => MbtilesTileProvider::raster_pixel(layer, coord),
             LayerSourceType::Unknown => Err(Error::Runtime("Unsupported source format".to_string())),
@@ -94,9 +94,11 @@ impl DynamicTileProvider {
     pub fn get_tile_for_layer(layer: &LayerMetadata, tile_req: &TileRequest) -> Result<TileData> {
         match layer.source_format {
             LayerSourceType::CloudOptimizedGeoTiff => CogTileProvider::tile(layer, tile_req),
-            LayerSourceType::GeoTiff | LayerSourceType::GeoPackage | LayerSourceType::ArcAscii | LayerSourceType::Netcdf => {
-                WarpingTileProvider::tile(layer, tile_req)
-            }
+            LayerSourceType::GeoTiff
+            | LayerSourceType::GeoPackage
+            | LayerSourceType::ArcAscii
+            | LayerSourceType::Vrt
+            | LayerSourceType::Netcdf => WarpingTileProvider::tile(layer, tile_req),
             LayerSourceType::Mbtiles => MbtilesTileProvider::tile(layer, tile_req.tile),
             LayerSourceType::Unknown => Err(Error::Runtime("Unsupported source format".to_string())),
         }
@@ -111,7 +113,7 @@ impl DynamicTileProvider {
     /// groups up to 8 MiB, gaps up to 64 KiB, at most 2x payload amplification).
     /// Distant BAND-interleaved chunks use separate groups. Individually oversized
     /// chunks are isolated and read in 8 MiB steps, never spanning large gaps.
-    /// Zooms below the native minimum use one batched GDAL warp;
+    /// Zooms below the native minimum use the configured warping backend;
     /// zooms above the native maximum return empty arrays.
     ///
     /// `tile_format` is ignored. Native tile size and DPI ratio 1 are required.
@@ -131,7 +133,7 @@ impl DynamicTileProvider {
     /// Checks the callback between compressed read groups/steps, individual
     /// band/native-chunk decodes and f32 conversions. Reader calls and codec
     /// decodes already in progress cannot be interrupted. Below native minimum
-    /// zoom the GDAL operation is uninterruptible; cancellation is checked before
+    /// zoom the warp is uninterruptible; cancellation is checked before
     /// and after it and the result is discarded if cancelled.
     ///
     /// # Errors
@@ -155,24 +157,17 @@ impl DynamicTileProvider {
     }
 
     pub fn get_diff_tile(&self, id_lhs: LayerId, id_rhs: LayerId, tile_req: &TileRequest) -> Result<TileData> {
-        let mut diff_tile_req = tile_req.clone();
-        diff_tile_req.tile_format = crate::TileFormat::RasterTile;
-
-        let tile1 = Self::get_tile_for_layer(self.layer_data(id_lhs)?, &diff_tile_req)?.data;
-        let tile2 = Self::get_tile_for_layer(self.layer_data(id_rhs)?, &diff_tile_req)?.data;
-
-        let tile1 = DenseArray::<f32>::from_raster_tile_bytes_with_cast(&tile1)?;
-        let tile2 = DenseArray::<f32>::from_raster_tile_bytes_with_cast(&tile2)?;
-
-        tilediff::diff_tiles(&tile1, &tile2, tile_req.tile_format)
+        DirectoryTileProvider::diff_tile(self.layer_data(id_lhs)?, self.layer_data(id_rhs)?, tile_req)
     }
 
     pub fn get_tile_color_mapped_for_layer(layer: &LayerMetadata, tile_req: &ColorMappedTileRequest) -> Result<TileData> {
         match layer.source_format {
             LayerSourceType::CloudOptimizedGeoTiff => CogTileProvider::tile_color_mapped(layer, tile_req),
-            LayerSourceType::GeoTiff | LayerSourceType::GeoPackage | LayerSourceType::ArcAscii | LayerSourceType::Netcdf => {
-                WarpingTileProvider::color_mapped_tile(layer, tile_req)
-            }
+            LayerSourceType::GeoTiff
+            | LayerSourceType::GeoPackage
+            | LayerSourceType::ArcAscii
+            | LayerSourceType::Vrt
+            | LayerSourceType::Netcdf => WarpingTileProvider::color_mapped_tile(layer, tile_req),
             LayerSourceType::Mbtiles => MbtilesTileProvider::tile(layer, tile_req.tile),
             LayerSourceType::Unknown => Err(Error::Runtime("Unsupported source format".to_string())),
         }

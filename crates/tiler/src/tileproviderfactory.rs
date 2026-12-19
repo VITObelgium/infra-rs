@@ -1,12 +1,12 @@
 use geo::{ZoomLevelStrategy, raster::formats::RasterFileFormat};
 
-use crate::{Result, cogtileprovider::CogTileProvider};
 use std::path::Path;
 
-use crate::{
-    Error, directorytileprovider::DirectoryTileProvider, mbtilestileprovider::MbtilesTileProvider, tileprovider::TileProvider,
-    warpingtileprovider::WarpingTileProvider,
-};
+#[cfg(any(feature = "gdal", feature = "terrio"))]
+use crate::{DirectoryTileProvider, WarpingTileProvider};
+use crate::{Error, Result, TileProvider};
+#[cfg(any(feature = "gdal", feature = "terrio"))]
+use crate::{cogtileprovider::CogTileProvider, mbtilestileprovider::MbtilesTileProvider};
 
 #[derive(Clone, Default)]
 pub struct TileProviderOptions {
@@ -15,27 +15,31 @@ pub struct TileProviderOptions {
     pub zoom_level_strategy: ZoomLevelStrategy,
 }
 
-/// Create a tile provider for hosting a single file
+/// Create a tile provider for a single file using the configured raster backend.
 pub fn create_single_file_tile_provider(path: &Path, opts: &TileProviderOptions) -> Result<Box<dyn TileProvider + Send + Sync>> {
     let raster_type = RasterFileFormat::guess_from_path(path);
 
-    if raster_type == RasterFileFormat::MBTiles {
-        Ok(Box::new(MbtilesTileProvider::new(path)?))
-    } else if raster_type == RasterFileFormat::GeoTiff && CogTileProvider::tiff_is_cog(path) {
-        Ok(Box::new(CogTileProvider::new(path, opts)?))
-    } else if WarpingTileProvider::supports_raster_type(raster_type) {
-        Ok(Box::new(WarpingTileProvider::new(path, opts)?))
-    } else {
-        Err(Error::Runtime(format!(
-            "No raster provider available for: {}",
-            path.to_string_lossy()
-        )))
+    #[cfg(any(feature = "gdal", feature = "terrio"))]
+    {
+        if raster_type == RasterFileFormat::MBTiles {
+            return Ok(Box::new(MbtilesTileProvider::new(path)?));
+        }
+        if raster_type == RasterFileFormat::GeoTiff && CogTileProvider::tiff_is_cog(path) {
+            return Ok(Box::new(CogTileProvider::new(path, opts)?));
+        }
+        if WarpingTileProvider::supports_raster_type(raster_type) {
+            return Ok(Box::new(WarpingTileProvider::new(path, opts)?));
+        }
     }
+
+    #[cfg(not(any(feature = "gdal", feature = "terrio")))]
+    let _ = (raster_type, opts);
+    Err(Error::Runtime(format!("No raster provider available for: {}", path.display())))
 }
 
-/// Create a suitable tile provider for hosting a file or directory
-/// In case of a directory, all supported files in the directory are hosted as separate layers
-/// In case of a file, the file is hosted as a single layer
+/// Create a suitable tile provider for hosting a file or directory.
+/// With either raster backend, a directory hosts its supported files as separate layers.
+/// A raster file can expose multiple layers, one per band.
 pub fn create_tile_provider(path: &Path, opts: &TileProviderOptions) -> Result<Box<dyn TileProvider + Send + Sync>> {
     if path.is_file() {
         if let Ok(provider) = create_single_file_tile_provider(path, opts) {
@@ -43,7 +47,9 @@ pub fn create_tile_provider(path: &Path, opts: &TileProviderOptions) -> Result<B
         }
 
         return Err(Error::Runtime(format!("Not a supported file: {}", path.to_string_lossy())));
-    } else if path.is_dir() {
+    }
+    #[cfg(any(feature = "gdal", feature = "terrio"))]
+    if path.is_dir() {
         return Ok(Box::new(DirectoryTileProvider::new(path, opts.clone())?));
     }
 

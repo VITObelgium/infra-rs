@@ -2,35 +2,21 @@ use std::ops::Range;
 
 use gdal::raster::GdalType;
 
-use inf::allocate::AlignedVec;
 use inf::legend::Legend;
 
 use geo::raster::formats::RasterFileFormat;
-use geo::{Array, ArrayDataType, ArrayMetadata, ArrayNum, DenseArray, RasterMetadata, RasterSize};
-use geo::{Columns, Coordinate, GeoReference, LatLonBounds, Rows, Tile, crs};
+use geo::{Array, ArrayDataType, ArrayNum, Coordinate, GeoReference, LatLonBounds, Tile, crs};
 use num::Num;
-use raster_tile::{CompressionAlgorithm, RasterTileIO};
 
 use crate::{
-    Error, PixelFormat, Result,
+    Error, Result,
     imageprocessing::{self},
     layermetadata::{LayerId, LayerMetadata},
     tiledata::TileData,
-    tileformat::TileFormat,
     tileio::{self, detect_raster_range},
     tileprovider::{ColorMappedTileRequest, TileProvider, TileRequest},
     tileproviderfactory::TileProviderOptions,
 };
-
-fn raw_tile_to_vito_tile_format<T: ArrayNum>(data: AlignedVec<T>, width: Columns, height: Rows) -> Result<TileData> {
-    let raster_tile = DenseArray::new(RasterMetadata::sized_for_type::<T>(RasterSize::with_rows_cols(height, width)), data)?;
-
-    Ok(TileData::new(
-        TileFormat::RasterTile,
-        PixelFormat::Native,
-        RasterTileIO::encode_raster_tile(&raster_tile, CompressionAlgorithm::Lz4Block)?,
-    ))
-}
 
 pub struct WarpingTileProvider {
     meta: Vec<LayerMetadata>,
@@ -74,33 +60,7 @@ impl WarpingTileProvider {
         T: ArrayNum + Num + GdalType,
     {
         let raw_tile_data = tileio::read_tile_data::<T>(meta, band_nr, req.tile, req.dpi_ratio, req.tile_size)?;
-        if raw_tile_data.is_empty() {
-            return Ok(TileData::default());
-        }
-
-        match req.tile_format {
-            TileFormat::Png => {
-                // The default legend is with grayscale colors in range 0-255
-                imageprocessing::raw_tile_to_png_color_mapped::<T>(
-                    raw_tile_data.as_ref(),
-                    (req.tile_size * req.dpi_ratio as u32) as usize,
-                    (req.tile_size * req.dpi_ratio as u32) as usize,
-                    Some(T::NODATA),
-                    &Legend::default(),
-                )
-            }
-            TileFormat::FloatEncodedPng => imageprocessing::raw_tile_to_float_encoded_png::<T>(
-                raw_tile_data.as_ref(),
-                (req.tile_size * req.dpi_ratio as u32) as usize,
-                (req.tile_size * req.dpi_ratio as u32) as usize,
-                Some(T::NODATA),
-            ),
-            TileFormat::RasterTile => {
-                let (meta, data) = raw_tile_data.into_raw_parts();
-                raw_tile_to_vito_tile_format::<T>(data, meta.size().cols, meta.size().rows)
-            }
-            _ => Err(Error::InvalidArgument("Invalid pixel format".to_string())),
-        }
+        imageprocessing::encode_warped_tile(&raw_tile_data, req.tile_format, &Legend::default())
     }
 
     fn verify_tile_dpi(dpi: u8) -> Result<()> {
@@ -179,6 +139,14 @@ impl WarpingTileProvider {
             ArrayDataType::Float32 => WarpingTileProvider::process_pixel_request::<f32>(meta, band_nr, tile, dpi_ratio, coord),
             ArrayDataType::Float64 => WarpingTileProvider::process_pixel_request::<f64>(meta, band_nr, tile, dpi_ratio, coord),
         }
+    }
+
+    pub(crate) fn read_multiband_cog_tile_warped(
+        path: &std::path::Path,
+        req: &TileRequest,
+        bands: Range<usize>,
+    ) -> Result<Vec<geo::DenseArray<f32>>> {
+        tileio::read_multiband_cog_tile_warped(path, req, bands)
     }
 
     pub fn value_range_for_extent(layer_meta: &LayerMetadata, extent: LatLonBounds, _zoom: Option<i32>) -> Result<Range<f64>> {

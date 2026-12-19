@@ -92,33 +92,37 @@ fn single_band_writer_rejects_negative_nodata_for_unsigned_types() {
     check(&[0_u64; 4]);
 }
 
-#[cfg(not(feature = "gdal"))]
+#[cfg(not(any(feature = "gdal", feature = "terrio")))]
 #[test]
-fn multiband_writing_requires_gdal() {
+fn multiband_writing_requires_a_backend() {
     let meta = georeference(2, 2);
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("unsupported.tif");
     let error = write_raster_bands(&path, &[(&meta, &[0.0_f32; 4]), (&meta, &[1.0; 4])], WriteRasterOptions::Default).unwrap_err();
     assert!(matches!(&error, Error::Runtime(_)), "{error}");
-    assert!(error.to_string().contains("requires the gdal feature"), "{error}");
+    assert!(error.to_string().contains("requires the gdal or terrio feature"), "{error}");
     assert!(!path.exists());
 }
 
-#[cfg(feature = "gdal")]
+#[cfg(any(feature = "gdal", feature = "terrio"))]
 mod round_trip {
     use super::*;
+    #[cfg(any(feature = "gdal", feature = "proj4rs"))]
+    use geo::crs::epsg::WGS84_WEB_MERCATOR;
 
     use geo::{
         RasterScale, Result,
-        crs::epsg::WGS84_WEB_MERCATOR,
-        raster::{GeoTiffWriteOptions, NetcdfWriteOptions, formats::FormatProvider, io::RasterIO},
+        raster::{GeoTiffWriteOptions, io::RasterIO},
     };
 
     fn check_round_trip<T: ArrayNum + From<f32>>() -> Result<()> {
         let directory = tempfile::tempdir()?;
         for nodata in [None, Some(-9999.0), Some(f64::NAN)] {
             let mut first = georeference(2, 2).copy_with_nodata(nodata);
+            #[cfg(feature = "gdal")]
             first.set_projection_from_epsg(WGS84_WEB_MERCATOR)?;
+            #[cfg(not(feature = "gdal"))]
+            first.set_projection("EPSG:3857".into());
             first.set_scale(Some(RasterScale { scale: 0.5, offset: -7.0 }));
             let mut second = first.clone();
             second.set_scale(Some(RasterScale {
@@ -137,13 +141,14 @@ mod round_trip {
                 ] {
                     let path = directory.path().join("round-trip.tif");
                     write_raster_bands(&path, &bands[..band_count], options)?;
-                    let mut reader = RasterIO::open_read_only_force_format(&path, FormatProvider::Gdal)?;
+                    let mut reader = RasterIO::open_read_only(&path)?;
                     assert_eq!(reader.band_count()?, band_count);
                     for (index, &(expected_meta, expected_data)) in bands[..band_count].iter().enumerate() {
                         assert_eq!(reader.data_type(index + 1)?, T::TYPE);
                         let (meta, data) = reader.read_raster_band::<T>(index + 1)?;
                         assert_eq!(meta.raster_size(), expected_meta.raster_size());
                         assert_eq!(meta.geo_transform(), expected_meta.geo_transform());
+                        #[cfg(any(feature = "gdal", feature = "proj4rs"))]
                         assert_eq!(meta.projected_epsg(), Some(WGS84_WEB_MERCATOR));
                         assert_eq!(meta.scale(), expected_meta.scale());
                         match nodata {
@@ -164,7 +169,9 @@ mod round_trip {
     }
 
     #[test]
+    #[cfg(feature = "gdal")]
     fn netcdf_preserves_raw_rows_and_per_band_metadata() -> Result<()> {
+        use geo::raster::NetcdfWriteOptions;
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("round-trip.nc");
         let mut first = georeference(4, 2).copy_with_nodata(Some(-9999.0));
@@ -240,5 +247,62 @@ mod round_trip {
     #[test]
     fn float64_preserves_raw_samples_and_band_metadata() -> Result<()> {
         check_round_trip::<f64>()
+    }
+}
+
+#[cfg(all(feature = "terrio", not(feature = "gdal")))]
+mod terrio_writes {
+    use super::*;
+    use geo::{
+        Result,
+        raster::{
+            Compression, GeoTiffWriteOptions, NetcdfWriteOptions, Predictor, TiffChunkType,
+            io::{RasterIO, write_raster_band_as},
+        },
+    };
+
+    #[test]
+    fn tiled_geotiff_preserves_native_integers_and_affine_transform() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("nested/rotated.tif");
+        let meta = GeoReference::new("EPSG:3857", RasterSize::square(2), [5., 10., 1., 50., 2., -10.].into(), None, None);
+        let data = [1_u64, 2, (1 << 54) + 1, 4];
+        let options = GeoTiffWriteOptions {
+            chunk_type: TiffChunkType::Tiled,
+            compression: Some(Compression::Deflate),
+            predictor: Some(Predictor::Horizontal),
+            sparse_ok: true,
+        };
+        write_raster_band(&path, &meta, &data, WriteRasterOptions::GeoTiff(options))?;
+        #[cfg(feature = "raster-io-geotiff")]
+        {
+            use geo::geotiff::{ChunkDataLayout, GeoTiffMetadata};
+            let tags = GeoTiffMetadata::from_file(&path)?;
+            assert!(matches!(tags.data_layout, ChunkDataLayout::Tiled(_)));
+            assert_eq!(tags.compression, Some(Compression::Deflate));
+            assert_eq!(tags.predictor, Some(Predictor::Horizontal));
+        }
+        let (actual, values) = RasterIO::open_read_only(path)?.read_raster_band::<u64>(1)?;
+        assert_eq!(actual.geo_transform(), meta.geo_transform());
+        assert_eq!(actual.projection(), "EPSG:3857");
+        assert_eq!(values.as_slice(), data);
+        Ok(())
+    }
+
+    #[test]
+    fn netcdf_round_trip_preserves_row_order_and_nodata() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rows.nc");
+        let meta = georeference(2, 2).copy_with_nodata(Some(-9999.));
+        let data = [1_i16, 2, -9999, 4];
+        let top_down = WriteRasterOptions::NetCdf(NetcdfWriteOptions { write_bottom_up: false });
+        assert!(write_raster_band(&path, &meta, &data, top_down).is_err());
+        assert!(!path.exists());
+        let bottom_up = WriteRasterOptions::NetCdf(NetcdfWriteOptions { write_bottom_up: true });
+        write_raster_band_as::<f32, _>(&path, &meta, &data, bottom_up)?;
+        let (actual, values) = RasterIO::open_read_only(path)?.read_raster_band::<f32>(1)?;
+        assert_eq!(actual.nodata(), meta.nodata());
+        assert_eq!(values.as_slice(), data.map(f32::from));
+        Ok(())
     }
 }

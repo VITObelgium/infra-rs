@@ -1,10 +1,9 @@
-use gdal::raster::GdalType;
-use geo::{Array, ArrayNum, DenseArray};
+use geo::{Array, DenseArray};
 use raster_tile::{CompressionAlgorithm, RasterTileIO};
 
 use crate::{Error, Result, TileData, TileFormat};
 
-pub fn diff_tiles<T: ArrayNum + GdalType>(tile1: &DenseArray<T>, tile2: &DenseArray<T>, format: TileFormat) -> Result<TileData> {
+pub fn diff_tiles(tile1: &DenseArray<f32>, tile2: &DenseArray<f32>, format: TileFormat) -> Result<TileData> {
     match format {
         #[cfg(feature = "vector-tiles")]
         #[allow(clippy::unwrap_used)] // Types are checked prior to unwrapping
@@ -14,7 +13,7 @@ pub fn diff_tiles<T: ArrayNum + GdalType>(tile1: &DenseArray<T>, tile2: &DenseAr
     }
 }
 
-fn diff_tiles_as_raster<T: ArrayNum + gdal::raster::GdalType>(tile1: &DenseArray<T>, tile2: &DenseArray<T>) -> Result<TileData> {
+fn diff_tiles_as_raster(tile1: &DenseArray<f32>, tile2: &DenseArray<f32>) -> Result<TileData> {
     use crate::PixelFormat;
 
     if tile1.size() != tile2.size() {
@@ -35,7 +34,7 @@ fn diff_tiles_as_raster<T: ArrayNum + gdal::raster::GdalType>(tile1: &DenseArray
 }
 
 #[cfg(feature = "vector-tiles")]
-fn diff_tiles_as_mvt<T: ArrayNum + gdal::raster::GdalType>(tile1: &DenseArray<T>, tile2: &DenseArray<T>) -> Result<TileData> {
+fn diff_tiles_as_mvt(tile1: &DenseArray<f32>, tile2: &DenseArray<f32>) -> Result<TileData> {
     use gdal::vector::LayerAccess;
     use geo::{Array, CellSize, GeoReference, Point, Tile, raster};
 

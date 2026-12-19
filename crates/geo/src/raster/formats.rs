@@ -7,12 +7,13 @@ use crate::{
 
 #[cfg(feature = "gdal")]
 pub mod gdal;
-#[cfg(feature = "raster-io-geotiff")]
-pub mod geotiff;
+
+#[cfg(feature = "terrio")]
+pub mod terrio;
 
 pub enum FormatProvider {
-    GeoTiff,
     Gdal,
+    Terrio,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
