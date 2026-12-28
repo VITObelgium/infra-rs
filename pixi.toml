@@ -39,7 +39,7 @@ conda-channel-test = { cmd = "python -m unittest discover -s conda -p test_updat
 
 [tasks]
 test_debug   = "cargo nextest run --profile ci  --workspace --config .cargo/config.vcpkg.toml --all-features"
-test_release = { cmd = "cargo nextest run --profile ci --workspace --config .cargo/config.vcpkg.toml --features=serde,gdal,gdal-static,derive,vector,vector-io-xlsx,rayon,python --release", env = { DYLD_FALLBACK_LIBRARY_PATH = "$DYLDFALLBACKLIBRARYPATH" } }
+test_release = { cmd = "cargo nextest run --profile ci --workspace --config .cargo/config.vcpkg.toml --features=serde,gdal,gdal-static,derive,vector-io-xlsx,rayon,python --release", env = { DYLD_FALLBACK_LIBRARY_PATH = "$DYLDFALLBACKLIBRARYPATH" } }
 
 [dependencies]
 pyarrow = ">=19.0.0,<20"
