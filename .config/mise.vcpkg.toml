@@ -65,7 +65,7 @@ run = [
   """
         {% set tgt = option(name="target") | default(value="") %}
         echo Vcpkg build for target {{tgt}}... && \
-        cargo vcpkg -v build \
+        cargo vcpkg -v build --manifest-path crates/geo/Cargo.toml \
         {% if tgt != "" %}--target {{ tgt }}{% endif %}
     """,
 ]
