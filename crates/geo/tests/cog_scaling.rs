@@ -26,7 +26,7 @@ fn source_georeference() -> GeoReference {
 }
 
 fn write_source(path: &Path, georef: &GeoReference, pixels: &[f32]) -> Result<()> {
-    let dataset = formats::gdal::create_in_memory_dataset_with_data(georef, pixels)?;
+    let dataset = formats::gdal::BorrowedMemDataset::from_slice(georef, pixels)?.to_owned_dataset()?;
     geo::raster::algo::gdal::translate(&dataset, path, &["-of".into(), "GTiff".into()])?;
     Ok(())
 }

@@ -113,7 +113,7 @@ pub fn rasterize_ds_with_cli_options<T: ArrayNum + GdalType>(
     }
     let initial_value = meta.nodata_as::<T>()?.unwrap_or(T::zero());
     let mut data = allocate::aligned_vec_filled_with(initial_value, meta.raster_size().cell_count());
-    let mem_ds = formats::gdal::BorrowedMemDataset::new(meta, &mut data)?;
+    let mem_ds = formats::gdal::BorrowedMemDataset::from_mut_slice(meta, &mut data)?;
 
     let mut usage_error: std::ffi::c_int = gdal_sys::CPLErr::CE_None as std::ffi::c_int;
     let result = unsafe {

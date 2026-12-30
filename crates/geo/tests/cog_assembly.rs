@@ -10,7 +10,7 @@ use geo::{
     Array, ArrayDataType, Columns, GeoReference, Result, Rows, Tile, ZoomLevelStrategy,
     cog::{CogCreationOptions, PredictorSelection, TileSource, WebTilesReader, create_cog_tiles},
     geotiff::{BandIndex, FIRST_BAND, GeoTiffMetadata, TiffChunkLocation, assemble_band_cogs, io},
-    raster::{Compression, algo::gdal::translate, formats::gdal::create_in_memory_dataset_with_data},
+    raster::{Compression, algo::gdal::translate, formats::gdal::BorrowedMemDataset},
 };
 
 const TILE_SIZE: usize = 256;
@@ -56,7 +56,7 @@ fn stage_band(
 ) -> Result<PathBuf> {
     let source = directory.join(format!("{name}_source.tif"));
     let output = directory.join(format!("{name}_cog.tif"));
-    let mut dataset = create_in_memory_dataset_with_data(georef, pixels)?;
+    let mut dataset = BorrowedMemDataset::from_slice(georef, pixels)?.to_owned_dataset()?;
     edit_metadata(&mut dataset)?;
     translate(&dataset, &source, &["-of".into(), "GTiff".into()])?.close()?;
     create_cog_tiles(&source, &output, options)?;
@@ -322,7 +322,7 @@ fn assert_metadata_domain_survives_assembly(band_domain: &str) -> Result<()> {
         let pixels: Vec<_> = (0..georef.raster_size().cell_count())
             .map(|index| (1 + index % 40 + band * 80) as u8)
             .collect();
-        let mut dataset = create_in_memory_dataset_with_data(&georef, &pixels)?;
+        let mut dataset = BorrowedMemDataset::from_slice(&georef, &pixels)?.to_owned_dataset()?;
         for &domain in &domains {
             dataset.set_metadata_item("CUSTOM_GLOBAL", global, domain)?;
         }
@@ -546,7 +546,7 @@ fn rejects_duplicate_globals_even_when_the_values_are_identical() -> Result<()> 
     let georef = source_georeference(1, 131);
     let pixels = vec![17; georef.raster_size().cell_count()];
     for (index, second_value) in ["first", "second"].into_iter().enumerate() {
-        let dataset = create_in_memory_dataset_with_data(&georef, &pixels)?;
+        let dataset = BorrowedMemDataset::from_slice(&georef, &pixels)?.to_owned_dataset()?;
         let mut metadata = CslStringList::new();
         metadata.add_string("DUPLICATE_GLOBAL=first")?;
         metadata.add_string(&format!("DUPLICATE_GLOBAL={second_value}"))?;
@@ -594,7 +594,7 @@ fn rejects_missing_non_cog_and_multiband_sources_without_touching_destination() 
     )?;
     let georef = source_georeference(1, 131);
     let pixels = vec![17; georef.raster_size().cell_count()];
-    let dataset = create_in_memory_dataset_with_data(&georef, &pixels)?;
+    let dataset = BorrowedMemDataset::from_slice(&georef, &pixels)?.to_owned_dataset()?;
     let plain_tiff = directory.path().join("plain.tif");
     translate(&dataset, &plain_tiff, &["-of".into(), "GTiff".into()])?.close()?;
     assert_rejected_without_replacing(&[plain_tiff], &directory.path().join("plain_output.tif"), "not a compatible COG")?;

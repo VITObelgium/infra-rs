@@ -488,7 +488,8 @@ mod tests {
             Some(255.0),
         );
         {
-            let mut dataset = raster::formats::gdal::create_in_memory_dataset_with_data(&georef, &[1_u8, 2, 3, 4, 5, 6, 7, 8, 9])?;
+            let mut dataset =
+                raster::formats::gdal::BorrowedMemDataset::from_slice(&georef, &[1_u8, 2, 3, 4, 5, 6, 7, 8, 9])?.to_owned_dataset()?;
             dataset.set_metadata_item("data_bounds", "[-180,-90,180,90]", "")?;
             raster::algo::gdal::translate(&dataset, &input, &["-of".into(), "GTiff".into()])?;
         }
@@ -541,7 +542,7 @@ mod tests {
             CellSize::square(0.5),
             None::<f64>,
         );
-        let source = raster::formats::gdal::create_in_memory_dataset_with_data(&georef, &[1_u8; 4])?;
+        let source = raster::formats::gdal::BorrowedMemDataset::from_slice(&georef, &[1_u8; 4])?.to_owned_dataset()?;
         let vrt = with_data_bounds(&source, Some("EPSG:4326"))?;
         assert_eq!(vrt.metadata_item("data_bounds", "").as_deref(), Some("[4,51,5,52]"));
         Ok(())
@@ -842,7 +843,7 @@ mod tests {
             Some(-9999.0),
         );
         {
-            let dataset = raster::formats::gdal::create_in_memory_dataset_with_data(&georef, &pixels)?;
+            let dataset = raster::formats::gdal::BorrowedMemDataset::from_slice(&georef, &pixels)?.to_owned_dataset()?;
             raster::algo::gdal::translate(&dataset, &input, &["-of".into(), "COG".into()])?;
         }
         create_cog_tiles(

@@ -25,7 +25,7 @@ fn assert_metadata_coefficients_preserve_raw_values(driver: &str, source_format:
     {
         let path = directory.path().join(format!("{driver}_{index}.tif"));
         {
-            let dataset = formats::gdal::create_in_memory_dataset_with_data(&georef, &pixels)?;
+            let dataset = formats::gdal::BorrowedMemDataset::from_slice(&georef, &pixels)?.to_owned_dataset()?;
             let mut band = dataset.rasterband(1)?;
             // GDAL omits identity coefficients when translating. Write nonidentity values first,
             // then replace their XML text in place to preserve the TIFF/COG layout.

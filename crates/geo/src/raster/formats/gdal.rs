@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{
-    ArrayDataType, ArrayNum, Columns, Error, GeoReference, Nodata, RasterScale, RasterSize, Result, Rows,
+    ArrayDataType, ArrayNum, Columns, Error, GeoReference, RasterScale, RasterSize, Result, Rows,
     gdalinterop::{FALSE, check_pointer, check_rc, create_output_directory_if_needed},
     raster::{
         WriteRasterOptions,
@@ -239,16 +239,7 @@ impl RasterFormat for GdalRasterIO {
         data: &[T],
         options: crate::raster::WriteRasterOptions,
     ) -> Result<()> {
-        let path = path.as_ref();
-        create_output_directory_if_needed(path)?;
-
-        // To write a raster to disk we need a dataset that contains the data
-        // Create a memory dataset with 0 bands, then assign a band given the pointer of our vector
-        // Creating a dataset with 1 band would casuse unnecessary memory allocation
-        let mut ds = create_in_memory_dataset_with_data(geo_reference, data)?;
-        write_to_disk(&mut ds, path, &write_raster_options_to_gdal(options), &[])?;
-
-        Ok(())
+        BorrowedMemDataset::from_slice(geo_reference, data)?.write_to_disk(path, options)
     }
 }
 
@@ -257,20 +248,7 @@ pub(crate) fn write_raster_bands<T: ArrayNum>(
     bands: &[(&GeoReference, &[T])],
     options: WriteRasterOptions,
 ) -> Result<()> {
-    if let [(georef, data)] = bands {
-        return GdalRasterIO::write_band::<T>(path, georef, data, options);
-    }
-    let path = path.as_ref();
-    create_output_directory_if_needed(path)?;
-
-    // The caller validates the bands. Their borrowed buffers outlive both the copy
-    // to disk and this pointer-backed memory dataset, which never escapes this call.
-    let mut ds = create_in_memory_dataset(bands[0].0.raster_size())?;
-    for (index, &(georef, data)) in bands.iter().enumerate() {
-        add_band_from_data_ptr(&mut ds, data)?;
-        metadata_to_dataset_band(&mut ds, georef, index + 1)?;
-    }
-    write_to_disk(&mut ds, path, &write_raster_options_to_gdal(options), &[])
+    BorrowedMemDataset::from_bands(bands)?.write_to_disk(path, options)
 }
 
 /// Open a GDAL raster dataset for reading
@@ -345,80 +323,137 @@ pub fn create_in_memory_dataset(size: RasterSize) -> Result<gdal::Dataset> {
     Ok(mem_driver.create(PathBuf::from("in_mem"), size.cols.count() as usize, size.rows.count() as usize, 0)?)
 }
 
-/// A single-band GDAL MEM destination that writes directly into borrowed pixels.
-/// Close or drop it before accessing the pixels again.
+/// A zero-copy GDAL MEM dataset. Use `from_slice` or `from_bands` for sources
+/// and `from_mut_slice` for destinations. Only destinations support pixel writes.
 ///
 /// ```compile_fail,E0499
 /// use geo::{GeoReference, RasterSize, raster::formats::gdal::BorrowedMemDataset};
 /// let meta = GeoReference::without_spatial_reference(RasterSize::square(2), None);
 /// let mut pixels = [0_u8; 4];
-/// let _ds = BorrowedMemDataset::new(&meta, &mut pixels).unwrap();
+/// let _ds = BorrowedMemDataset::from_mut_slice(&meta, &mut pixels).unwrap();
 /// pixels.fill(1); // The implicit dataset close may still write to pixels.
 /// ```
-pub struct BorrowedMemDataset<'a, T> {
+///
+/// ```compile_fail,E0597
+/// use geo::{GeoReference, RasterSize, raster::formats::gdal::BorrowedMemDataset};
+/// let meta = GeoReference::without_spatial_reference(RasterSize::square(2), None);
+/// let _ds = {
+///     let pixels = vec![0_u8; 4];
+///     BorrowedMemDataset::from_slice(&meta, &pixels).unwrap()
+/// };
+/// ```
+///
+/// ```compile_fail,E0599
+/// use geo::{GeoReference, RasterSize, raster::formats::gdal::BorrowedMemDataset};
+/// let meta = GeoReference::without_spatial_reference(RasterSize::square(2), None);
+/// let mut ds = BorrowedMemDataset::from_slice(&meta, &[0_u8; 4]).unwrap();
+/// let source = ds.to_owned_dataset().unwrap();
+/// ds.warp_cli(&source, &[], &vec![]).unwrap();
+/// ```
+pub struct BorrowedMemDataset<'a, T, const WRITABLE: bool = true> {
     ds: gdal::Dataset,
     _pixels: PixelBorrow<'a, T>,
 }
 
-struct PixelBorrow<'a, T>(PhantomData<&'a mut [T]>);
+struct PixelBorrow<'a, T>(PhantomData<&'a [T]>);
 
-// PhantomData alone permits the borrow to end at last use. Drop keeps it live
-// until after the preceding dataset field has flushed its pending writes.
+// Keep the borrow alive through the dataset field's destructor, even after last use.
 impl<T> Drop for PixelBorrow<'_, T> {
     fn drop(&mut self) {}
 }
 
-impl<'a, T: ArrayNum> BorrowedMemDataset<'a, T> {
-    /// Borrows an initialized, contiguous row-major band without copying it.
+impl<'a, T: ArrayNum> BorrowedMemDataset<'a, T, true> {
+    /// Equivalent to [`Self::from_mut_slice`].
     pub fn new(meta: &GeoReference, pixels: &'a mut [T]) -> Result<Self> {
-        let (cols, rows) = (meta.columns().count(), meta.rows().count());
-        if cols <= 0 || rows <= 0 || (cols as usize).checked_mul(rows as usize) != Some(pixels.len()) {
-            return Err(Error::InvalidArgument("Band data does not match raster dimensions".into()));
-        }
+        Self::from_mut_slice(meta, pixels)
+    }
 
+    /// Borrows an initialized row-major band exclusively until close or drop.
+    pub fn from_mut_slice(meta: &GeoReference, pixels: &'a mut [T]) -> Result<Self> {
+        // SAFETY: ArrayNum permits arbitrary pixel writes and the borrow is exclusive for 'a.
+        unsafe { Self::build(meta, [(meta, std::ptr::from_mut(pixels).cast_const())]) }
+    }
+
+    /// Warps into the borrowed pixels, preserving initial values in skipped regions.
+    pub fn warp_cli(&mut self, source: &gdal::Dataset, options: &[String], key_value_options: &Vec<(String, String)>) -> Result<()> {
+        crate::raster::algo::gdal::warp_cli(source, &mut self.ds, options, key_value_options)
+    }
+}
+
+impl<'a, T: GdalType + bytemuck::NoUninit> BorrowedMemDataset<'a, T, false> {
+    /// Borrows a single contiguous row-major band for reading.
+    pub fn from_slice(meta: &GeoReference, pixels: &'a [T]) -> Result<Self> {
+        Self::from_bands(&[(meta, pixels)])
+    }
+
+    /// Borrows bands with a common grid, retaining only the pixel borrows.
+    pub fn from_bands(bands: &[(&GeoReference, &'a [T])]) -> Result<Self> {
+        let &(first, _) = bands
+            .first()
+            .ok_or_else(|| Error::InvalidArgument("At least one raster band is required".into()))?;
+        // SAFETY: All slices live for 'a. The read-only mode exposes no pixel writes.
+        unsafe { Self::build(first, bands.iter().map(|&(meta, pixels)| (meta, std::ptr::from_ref(pixels)))) }
+    }
+}
+
+impl<'a, T: GdalType + bytemuck::NoUninit, const WRITABLE: bool> BorrowedMemDataset<'a, T, WRITABLE> {
+    // SAFETY: Each slice must remain valid for 'a, with exclusive writable access if WRITABLE.
+    unsafe fn build<'m>(first: &GeoReference, bands: impl IntoIterator<Item = (&'m GeoReference, *const [T])>) -> Result<Self> {
+        let (cols, rows) = (first.columns().count(), first.rows().count());
+        if cols <= 0 || rows <= 0 {
+            return Err(Error::InvalidArgument("Raster dimensions must be positive".into()));
+        }
+        let count = (cols as usize).checked_mul(rows as usize);
         let data_type = T::gdal_ordinal();
         let pixel_bytes = unsafe { gdal_sys::GDALGetDataTypeSizeBytes(data_type) } as usize;
-        let address = pixels.as_mut_ptr().expose_provenance();
-        if pixel_bytes == 0 || pixel_bytes != size_of::<T>() || !address.is_multiple_of(pixel_bytes) {
-            return Err(Error::InvalidArgument("Buffer does not match the GDAL pixel layout".into()));
+        let mut ds = create_in_memory_dataset(first.raster_size())?;
+        for (index, (meta, pixels)) in bands.into_iter().enumerate() {
+            if meta.raster_size() != first.raster_size() || count != Some(pixels.len()) {
+                return Err(Error::InvalidArgument("Band data does not match raster dimensions".into()));
+            }
+            if index != 0 && (meta.projection() != first.projection() || meta.geo_transform() != first.geo_transform()) {
+                return Err(Error::InvalidArgument(
+                    "Band projection and geotransform must match the first band".into(),
+                ));
+            }
+            let address = pixels.cast::<T>().expose_provenance();
+            if pixel_bytes == 0 || pixel_bytes != size_of::<T>() || !address.is_multiple_of(pixel_bytes) {
+                return Err(Error::InvalidArgument("Buffer does not match the GDAL pixel layout".into()));
+            }
+            let mut options = CslStringList::new();
+            options.add_string(&format!("DATAPOINTER=0x{address:x}"))?;
+            // SAFETY: The checked layout fits the live slice. The wrapper never transfers the handle.
+            check_rc(unsafe { gdal_sys::GDALAddBand(ds.c_dataset(), data_type, options.as_ptr()) })?;
+            metadata_to_dataset_band(&mut ds, meta, index + 1)?;
         }
-
-        let mut ds = create_in_memory_dataset(meta.raster_size())?;
-        let mut options = CslStringList::new();
-        options.add_string(&format!("DATAPOINTER=0x{address:x}"))?;
-        // SAFETY: The validated buffer is exclusively borrowed for the dataset's lifetime.
-        // Never expose &mut Dataset: mem::replace could detach it from that borrow.
-        check_rc(unsafe { gdal_sys::GDALAddBand(ds.c_dataset(), data_type, options.as_ptr()) })?;
-        metadata_to_dataset_band(&mut ds, meta, 1)?;
         Ok(Self {
             ds,
             _pixels: PixelBorrow(PhantomData),
         })
     }
 
+    // Even &Dataset allows pixel writes. Keep this internal to audited GDAL operations.
     pub(crate) fn dataset(&self) -> &gdal::Dataset {
         &self.ds
     }
 
-    /// Warps into the borrowed pixels, preserving their initial values in skipped regions.
-    pub fn warp_cli(&mut self, source: &gdal::Dataset, options: &[String], key_value_options: &Vec<(String, String)>) -> Result<()> {
-        crate::raster::algo::gdal::warp_cli(source, &mut self.ds, options, key_value_options)
+    /// Copies the bands into independent GDAL storage for unrestricted dataset access.
+    pub fn to_owned_dataset(&self) -> Result<gdal::Dataset> {
+        let driver = gdal::DriverManager::get_driver_by_name("MEM")?;
+        Ok(self.ds.create_copy(&driver, "", &Default::default())?)
+    }
+
+    /// Writes directly from the borrowed bands without staging a second raster.
+    pub fn write_to_disk(&self, path: impl AsRef<Path>, options: WriteRasterOptions) -> Result<()> {
+        let path = path.as_ref();
+        create_output_directory_if_needed(path)?;
+        write_to_disk(&self.ds, path, &write_raster_options_to_gdal(options))
     }
 
     /// Flushes pending writes and releases the pixel borrow, reporting GDAL errors.
     pub fn close(self) -> Result<()> {
         Ok(self.ds.close()?)
     }
-}
-
-/// Creates an in-memory dataset with the provided metadata.
-/// The array passed data will be used as the dataset band.
-/// Make sure the data array is the correct size and will live as long as the dataset.
-pub fn create_in_memory_dataset_with_data<T: GdalType + Nodata>(meta: &GeoReference, data: &[T]) -> Result<gdal::Dataset> {
-    let mut ds = create_in_memory_dataset(meta.raster_size())?;
-    add_band_from_data_ptr(&mut ds, data)?;
-    metadata_to_dataset_band(&mut ds, meta, 1)?;
-    Ok(ds)
 }
 
 pub(crate) fn metadata_to_dataset_band(ds: &mut gdal::Dataset, meta: &GeoReference, band_index: usize) -> Result<()> {
@@ -430,18 +465,6 @@ pub(crate) fn metadata_to_dataset_band(ds: &mut gdal::Dataset, meta: &GeoReferen
         band.set_offset(scale.offset)?;
         band.set_scale(scale.scale)?;
     }
-
-    Ok(())
-}
-
-fn add_band_from_data_ptr<T: GdalType>(ds: &mut gdal::Dataset, data: &[T]) -> Result<()> {
-    // convert the data pointer to a string
-    let data_ptr = format!("DATAPOINTER={:p}", data.as_ptr());
-
-    let mut str_options = gdal::cpl::CslStringList::new();
-    str_options.add_string(data_ptr.as_str())?;
-    let rc = unsafe { gdal_sys::GDALAddBand(ds.c_dataset(), T::gdal_ordinal(), str_options.as_ptr()) };
-    check_rc(rc)?;
 
     Ok(())
 }
@@ -460,13 +483,7 @@ fn create_raster_driver_for_path(path: impl AsRef<Path>) -> Result<gdal::Driver>
 }
 
 // Write dataset to disk using the Drivers CreateCopy method
-fn write_to_disk(
-    ds: &mut gdal::Dataset,
-    path: impl AsRef<Path>,
-    driver_options: &[String],
-    metadata_values: &[(String, String)],
-) -> Result<()> {
-    let path = path.as_ref();
+fn write_to_disk(ds: &gdal::Dataset, path: &Path, driver_options: &[String]) -> Result<()> {
     let driver = create_raster_driver_for_path(path)?;
 
     let mut c_opts = CslStringList::new();
@@ -478,10 +495,6 @@ fn write_to_disk(
         // Provide sane default for GeoTIFF files
         c_opts.add_string("COMPRESS=LZW")?;
         c_opts.add_string("NUM_THREADS=ALL_CPUS")?;
-    }
-
-    for (key, value) in metadata_values {
-        ds.set_metadata_item(key, value, "")?;
     }
 
     let path_str = path.to_string_lossy();
@@ -607,6 +620,27 @@ mod tests {
                 Err(Error::InvalidArgument(_))
             ));
         }
+    }
+
+    #[test]
+    fn borrowed_sources_validate_every_band() {
+        let meta = GeoReference::without_spatial_reference(RasterSize::square(2), None);
+        let other = GeoReference::without_spatial_reference(RasterSize::square(1), None);
+        assert!(BorrowedMemDataset::<u8, false>::from_bands(&[]).is_err());
+        assert!(BorrowedMemDataset::from_slice(&meta, &[0_u8; 3]).is_err());
+        assert!(BorrowedMemDataset::from_bands(&[(&meta, &[0_u8; 4]), (&meta, &[1; 5])]).is_err());
+        assert!(BorrowedMemDataset::from_bands(&[(&meta, &[0_u8; 4]), (&other, &[1])]).is_err());
+    }
+
+    #[test]
+    fn owned_copy_is_independent_of_borrowed_bands() -> Result<()> {
+        let meta = GeoReference::without_spatial_reference(RasterSize::square(2), None);
+        let mut pixels = vec![1_i16, 2, 3, 4];
+        let ds = BorrowedMemDataset::from_bands(&[(&meta, &pixels), (&meta, &[5, 6, 7, 8])])?.to_owned_dataset()?;
+        pixels.fill(0);
+        assert_eq!(ds.rasterband(1)?.read_band_as::<i16>()?.data(), &[1, 2, 3, 4]);
+        assert_eq!(ds.rasterband(2)?.read_band_as::<i16>()?.data(), &[5, 6, 7, 8]);
+        Ok(())
     }
 
     #[test]

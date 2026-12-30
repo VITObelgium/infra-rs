@@ -48,7 +48,24 @@ fn polygonize_dataset(ds: &gdal::Dataset) -> Result<gdal::Dataset> {
     Ok(mem_ds)
 }
 
-pub fn polygonize<T: GdalType + Nodata>(meta: &GeoReference, data: &[T]) -> Result<gdal::Dataset> {
-    let ds = raster::formats::gdal::create_in_memory_dataset_with_data(meta, data)?;
-    polygonize_dataset(&ds)
+pub fn polygonize<T: GdalType + Nodata + bytemuck::NoUninit>(meta: &GeoReference, data: &[T]) -> Result<gdal::Dataset> {
+    let ds = raster::formats::gdal::BorrowedMemDataset::from_slice(meta, data)?;
+    polygonize_dataset(ds.dataset())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RasterSize;
+
+    #[test]
+    fn polygons_outlive_borrowed_pixels() -> Result<()> {
+        let meta = GeoReference::without_spatial_reference(RasterSize::square(2), None);
+        let polygons = {
+            let pixels = vec![1_u8, 1, 2, 2];
+            polygonize(&meta, &pixels)?
+        };
+        assert_eq!(polygons.layer(0)?.feature_count(), 2);
+        Ok(())
+    }
 }

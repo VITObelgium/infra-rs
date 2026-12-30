@@ -180,7 +180,7 @@ pub fn read_raster_tile_warped<T: ArrayNum + GdalType>(
     let meta = RasterMetadata::sized_for_type::<T>(RasterSize::square(scaled_size));
     // A fully masked source region can leave the destination untouched.
     let mut data = DenseArray::<T>::filled_with_nodata(meta);
-    let mut dest_ds = formats::gdal::BorrowedMemDataset::new(&dest_extent, data.as_mut_slice())?;
+    let mut dest_ds = formats::gdal::BorrowedMemDataset::from_mut_slice(&dest_extent, data.as_mut_slice())?;
     dest_ds.warp_cli(&src_ds, &options, &key_value_options)?;
     dest_ds.close()?;
 
