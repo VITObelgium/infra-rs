@@ -20,7 +20,6 @@
                     "features": [
                         "gdal",
                         "proj4rs",
-                        "vector",
                         "vector-io-xlsx",
                         "vector-io-csv",
                         "rayon",
@@ -32,7 +31,6 @@
                     "features": [
                         "gdal",
                         "proj4rs",
-                        "vector",
                         "vector-io-xlsx",
                         "vector-io-csv",
                         "rayon",
