@@ -107,10 +107,18 @@ impl<T: ArrayNum, Metadata: ArrayMetadata> DenseArray<T, Metadata> {
     }
 
     fn cell_index(&self, cell: Cell) -> usize {
-        (cell.row * self.columns().count() + cell.col) as usize
+        let size = self.size();
+        assert!(
+            (0..size.rows.count()).contains(&cell.row) && (0..size.cols.count()).contains(&cell.col),
+            "Cell {cell:?} outside raster {size}"
+        );
+        (cell.row as usize)
+            .checked_mul(size.cols.count() as usize)
+            .and_then(|offset| offset.checked_add(cell.col as usize))
+            .expect("Cell index overflow")
     }
 
-    pub fn vec_mut(&mut self) -> &mut AlignedVec<T> {
+    pub fn vec_mut(&mut self) -> &mut [T] {
         &mut self.data
     }
 }
@@ -408,22 +416,14 @@ impl<T: ArrayNum, Metadata: ArrayMetadata> std::ops::Index<Cell> for DenseArray<
 
     fn index(&self, cell: Cell) -> &Self::Output {
         let index = self.cell_index(cell);
-        debug_assert!(index < self.data.len(), "Cell index out of bounds");
-        unsafe {
-            // SAFETY: The caller must provide an in-bounds cell; only checked in debug builds.
-            self.data.get_unchecked(index)
-        }
+        &self.data[index]
     }
 }
 
 impl<T: ArrayNum, Metadata: ArrayMetadata> std::ops::IndexMut<Cell> for DenseArray<T, Metadata> {
     fn index_mut(&mut self, cell: Cell) -> &mut Self::Output {
         let index = self.cell_index(cell);
-        debug_assert!(index < self.data.len(), "Cell index out of bounds");
-        unsafe {
-            // SAFETY: The caller must provide an in-bounds cell; only checked in debug builds.
-            self.data.get_unchecked_mut(index)
-        }
+        &mut self.data[index]
     }
 }
 
@@ -432,6 +432,24 @@ mod tests {
     use crate::{Nodata, testutils::compare_fp_vectors};
 
     use super::*;
+
+    #[test]
+    fn indexing_checks_each_axis_before_flattening() {
+        let mut raster = DenseArray::<u8>::zeros(RasterMetadata::sized_for_type::<u8>(RasterSize::square(2)));
+        raster[Cell::from_row_col(1, 1)] = 42;
+        assert_eq!(raster[Cell::from_row_col(1, 1)], 42);
+        for cell in [(-1, 0), (1, -1), (0, 2), (2, 0), (i32::MAX, 1)].map(Cell::from) {
+            assert!(std::panic::catch_unwind(|| raster[cell]).is_err());
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| raster[cell] = 1)).is_err());
+        }
+        assert_eq!(raster.as_slice(), &[0, 0, 0, 42]);
+    }
+
+    #[test]
+    #[should_panic(expected = "outside raster")]
+    fn empty_raster_has_no_first_cell() {
+        let _ = DenseArray::<u8>::empty()[Cell::from_row_col(0, 0)];
+    }
 
     #[test]
     fn cast_dense_raster() {
