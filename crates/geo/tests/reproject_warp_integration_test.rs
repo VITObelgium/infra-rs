@@ -15,73 +15,67 @@ mod tests {
     use std::{path::Path, process::Command};
     use tempfile::TempDir;
 
-    /// Dumps comparison timings to stdout
-    fn dump_comparison_timings(timings: HashMap<String, (Duration, Duration)>) {
+    #[derive(Default)]
+    struct Timing {
+        geo: Duration,
+        gdal: Duration,
+        #[cfg(feature = "terrio")]
+        terrio: Duration,
+    }
+
+    type Timings = HashMap<String, Timing>;
+
+    fn speedup(duration: Duration, baseline: Duration) -> String {
+        if duration == baseline {
+            "same".into()
+        } else if duration < baseline {
+            format!("\x1b[32m{:>6.2}x faster\x1b[0m", baseline.div_duration_f64(duration))
+        } else {
+            format!("\x1b[31m{:>6.2}x slower\x1b[0m", duration.div_duration_f64(baseline))
+        }
+    }
+
+    fn print_timing(name: &str, timing: &Timing) {
+        print!(
+            "{name:<50} {:>10.3} {:>10.3} {}",
+            timing.geo.as_secs_f64(),
+            timing.gdal.as_secs_f64(),
+            speedup(timing.geo, timing.gdal)
+        );
+        #[cfg(feature = "terrio")]
+        print!(" {:>10.3} {}", timing.terrio.as_secs_f64(), speedup(timing.terrio, timing.gdal));
+        println!();
+    }
+
+    fn dump_comparison_timings(timings: Timings) {
         if timings.is_empty() {
             return;
         }
-
+        #[cfg(feature = "terrio")]
+        println!("\n=== Geo vs GDAL vs Terrio Performance Comparison ===");
+        #[cfg(not(feature = "terrio"))]
         println!("\n=== Geo vs GDAL Performance Comparison ===");
-
-        // Sort by geo duration (longest first)
-        let mut sorted_timings: Vec<_> = timings.into_iter().collect();
-        sorted_timings.sort_by_key(|timing| std::cmp::Reverse(timing.1.0));
-
-        let mut total_geo_duration = Duration::new(0, 0);
-        let mut total_gdal_duration = Duration::new(0, 0);
-
-        println!("{:<50} {:>10} {:>10} {:>14}", "Test Name", "Geo (s)", "GDAL (s)", "Speedup");
-        println!("{}", "=".repeat(87));
-
-        for (test_name, (geo_duration, gdal_duration)) in &sorted_timings {
-            total_geo_duration += *geo_duration;
-            total_gdal_duration += *gdal_duration;
-
-            let speedup = if gdal_duration.as_secs_f64() > 0.0 {
-                geo_duration.as_secs_f64() / gdal_duration.as_secs_f64()
-            } else {
-                f64::INFINITY
-            };
-
-            let speedup_str = if speedup < 1.0 {
-                format!("\x1b[32m{:>6.2}x faster\x1b[0m", 1.0 / speedup)
-            } else if speedup > 1.0 {
-                format!("\x1b[31m{:>6.2}x slower\x1b[0m", speedup)
-            } else {
-                "same".to_string()
-            };
-
-            println!(
-                "{:<50} {:>10.3} {:>10.3} {:>14}",
-                test_name,
-                geo_duration.as_secs_f64(),
-                gdal_duration.as_secs_f64(),
-                speedup_str
-            );
-
-            // use granite_rs::*;
-            // println!(
-            //     "{}",
-            //     bars(
-            //         "Warp comparison",
-            //         &[
-            //             ("geo".to_string(), geo_duration.as_secs_f64()),
-            //             ("gdal".to_string(), gdal_duration.as_secs_f64()),
-            //         ],
-            //         &def_plot()
-            //     )
-            // );
+        let mut rows: Vec<_> = timings.into_iter().collect();
+        rows.sort_by_key(|(_, timing)| std::cmp::Reverse(timing.geo));
+        let mut header = format!("{:<50} {:>10} {:>10} {:>14}", "Test Name", "Geo (s)", "GDAL (s)", "Geo vs GDAL");
+        if cfg!(feature = "terrio") {
+            header.push_str(" Terrio (s) Terrio vs GDAL");
         }
-
-        println!("{}", "=".repeat(87));
-        println!(
-            "{:<50} {:>10.3} {:>10.3}",
-            "TOTAL",
-            total_geo_duration.as_secs_f64(),
-            total_gdal_duration.as_secs_f64()
-        );
-
-        println!("{}", "=".repeat(87));
+        let separator = "=".repeat(header.len());
+        println!("{header}\n{separator}");
+        let mut total = Timing::default();
+        for (name, timing) in rows {
+            total.geo += timing.geo;
+            total.gdal += timing.gdal;
+            #[cfg(feature = "terrio")]
+            {
+                total.terrio += timing.terrio;
+            }
+            print_timing(&name, &timing);
+        }
+        println!("{separator}");
+        print_timing("TOTAL", &total);
+        println!("{separator}");
     }
 
     fn workspace_test_data_dir() -> std::path::PathBuf {
@@ -201,13 +195,53 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "terrio")]
+    fn warp_using_terrio(input: &Path, opts: &WarpOptions) -> Result<terrio::RasterDataset> {
+        use terrio::{
+            crs::SpatialRef,
+            ops::{
+                overview::OverviewSelection,
+                warp::{WarpOptions as TerrioOptions, warp_paths},
+            },
+        };
+
+        let TargetSrs::Epsg(epsg) = &opts.target_srs else {
+            return Err(Error::InvalidArgument("Terrio benchmark requires an EPSG target".into()));
+        };
+        let mut options = TerrioOptions {
+            dst_srs: Some(SpatialRef::from_epsg(epsg.code().into()).map_err(terrio::Error::from)?),
+            overview: OverviewSelection::None,
+            error_threshold: opts.error_threshold,
+            ..Default::default()
+        };
+        match opts.target_size {
+            WarpTargetSize::Source => {}
+            WarpTargetSize::Sized(size) | WarpTargetSize::Exact(_, size) => {
+                options.size = Some((size.cols.count() as usize, size.rows.count() as usize));
+                if let WarpTargetSize::Exact(transform, _) = opts.target_size {
+                    options.dst_transform = Some(transform.into());
+                }
+            }
+            WarpTargetSize::CellSize(cell, alignment) => {
+                options.resolution = Some((cell.x(), cell.y().abs()));
+                options.target_aligned_pixels = alignment == TargetPixelAlignment::Yes;
+            }
+        }
+        let paths = [input.to_string_lossy().into_owned()];
+        let run = || warp_paths(&paths, &options);
+        Ok(match opts.num_threads {
+            NumThreads::AllCpus => run(),
+            NumThreads::Count(n) => terrio::with_thread_limit(n, run),
+        }?)
+    }
+
     fn run_comparison<T: ArrayNum>(
         input: &Path,
         opts: &WarpOptions,
         name: &str,
         bbox_tolerance: f64,
         raster_diff_tolerance: f64,
-        timings: &mut HashMap<String, (Duration, Duration)>,
+        timings: &mut Timings,
     ) -> Result<()> {
         log::debug!("[{name}] Running warp comparison");
 
@@ -221,8 +255,28 @@ mod tests {
         let gdal_duration = start.elapsed();
         log::debug!("[{name}] Gdal warp duration {gdal_duration:?}");
 
-        // Store the timing comparison
-        timings.insert(name.to_string(), (geo_duration, gdal_duration));
+        #[cfg(feature = "terrio")]
+        let terrio_duration = {
+            let start = std::time::Instant::now();
+            let result = warp_using_terrio(input, opts)?;
+            let elapsed = start.elapsed();
+            let size = gdal_raster.metadata().raster_size();
+            assert_eq!(
+                (result.raster.cols, result.raster.rows),
+                (size.cols.count() as usize, size.rows.count() as usize),
+                "[{name}] Terrio grid size differs from GDAL"
+            );
+            elapsed
+        };
+        timings.insert(
+            name.to_string(),
+            Timing {
+                geo: geo_duration,
+                gdal: gdal_duration,
+                #[cfg(feature = "terrio")]
+                terrio: terrio_duration,
+            },
+        );
 
         #[cfg(not(debug_assertions))]
         if gdal_duration < geo_duration {
@@ -242,7 +296,7 @@ mod tests {
         store_test_output(geo_raster, gdal_raster, name)
     }
 
-    fn integration_warp_vs_gdalwarp_source_size(timings: &mut HashMap<String, (Duration, Duration)>) -> Result<()> {
+    fn integration_warp_vs_gdalwarp_source_size(timings: &mut Timings) -> Result<()> {
         let input_path = workspace_test_data_dir().join("landusebyte.tif");
         run_comparison::<u8>(
             &input_path,
@@ -259,7 +313,7 @@ mod tests {
         )
     }
 
-    fn integration_warp_vs_gdalwarp_source_size_mt(timings: &mut HashMap<String, (Duration, Duration)>) -> Result<()> {
+    fn integration_warp_vs_gdalwarp_source_size_mt(timings: &mut Timings) -> Result<()> {
         let input_path = workspace_test_data_dir().join("landusebyte.tif");
         run_comparison::<u8>(
             &input_path,
@@ -276,7 +330,7 @@ mod tests {
         )
     }
 
-    fn integration_warp_vs_gdalwarp_source_size_error_threshold(timings: &mut HashMap<String, (Duration, Duration)>) -> Result<()> {
+    fn integration_warp_vs_gdalwarp_source_size_error_threshold(timings: &mut Timings) -> Result<()> {
         let input_path = workspace_test_data_dir().join("landusebyte.tif");
         run_comparison::<u8>(
             &input_path,
@@ -293,7 +347,7 @@ mod tests {
         )
     }
 
-    fn integration_warp_vs_gdalwarp_source_size_error_threshold_mt(timings: &mut HashMap<String, (Duration, Duration)>) -> Result<()> {
+    fn integration_warp_vs_gdalwarp_source_size_error_threshold_mt(timings: &mut Timings) -> Result<()> {
         let input_path = workspace_test_data_dir().join("landusebyte.tif");
         run_comparison::<u8>(
             &input_path,
@@ -310,7 +364,7 @@ mod tests {
         )
     }
 
-    fn integration_warp_vs_gdalwarp_fixed_size(timings: &mut HashMap<String, (Duration, Duration)>) -> Result<()> {
+    fn integration_warp_vs_gdalwarp_fixed_size(timings: &mut Timings) -> Result<()> {
         let input_path = workspace_test_data_dir().join("landusebyte.tif");
         run_comparison::<u8>(
             &input_path,
@@ -327,7 +381,7 @@ mod tests {
         )
     }
 
-    fn integration_warp_vs_gdalwarp_fixed_size_error_threshold(timings: &mut HashMap<String, (Duration, Duration)>) -> Result<()> {
+    fn integration_warp_vs_gdalwarp_fixed_size_error_threshold(timings: &mut Timings) -> Result<()> {
         let input_path = workspace_test_data_dir().join("landusebyte.tif");
         run_comparison::<u8>(
             &input_path,
@@ -344,7 +398,7 @@ mod tests {
         )
     }
 
-    fn integration_warp_vs_gdalwarp_cell_size(timings: &mut HashMap<String, (Duration, Duration)>) -> Result<()> {
+    fn integration_warp_vs_gdalwarp_cell_size(timings: &mut Timings) -> Result<()> {
         let input_path = workspace_test_data_dir().join("landusebyte.tif");
         run_comparison::<u8>(
             &input_path,
@@ -361,7 +415,7 @@ mod tests {
         )
     }
 
-    fn integration_warp_vs_gdalwarp_cell_size_error_threshold(timings: &mut HashMap<String, (Duration, Duration)>) -> Result<()> {
+    fn integration_warp_vs_gdalwarp_cell_size_error_threshold(timings: &mut Timings) -> Result<()> {
         let input_path = workspace_test_data_dir().join("landusebyte.tif");
         run_comparison::<u8>(
             &input_path,
@@ -378,7 +432,7 @@ mod tests {
         )
     }
 
-    fn integration_warp_vs_gdalwarp_cell_size_target_aligned_pixels(timings: &mut HashMap<String, (Duration, Duration)>) -> Result<()> {
+    fn integration_warp_vs_gdalwarp_cell_size_target_aligned_pixels(timings: &mut Timings) -> Result<()> {
         let input_path = workspace_test_data_dir().join("landusebyte.tif");
         run_comparison::<u8>(
             &input_path,
@@ -395,9 +449,7 @@ mod tests {
         )
     }
 
-    fn slow_test_integration_warp_vs_gdalwarp_cell_size_target_aligned_pixels_10m_mt(
-        timings: &mut HashMap<String, (Duration, Duration)>,
-    ) -> Result<()> {
+    fn slow_test_integration_warp_vs_gdalwarp_cell_size_target_aligned_pixels_10m_mt(timings: &mut Timings) -> Result<()> {
         let input_path = workspace_test_data_dir().join("landusebyte.tif");
         run_comparison::<u8>(
             &input_path,
@@ -418,7 +470,7 @@ mod tests {
     fn run_all_warp_integration_tests() -> Result<()> {
         println!("Running all warp integration tests sequentially...\n");
 
-        let mut timings = HashMap::new();
+        let mut timings = Timings::new();
 
         integration_warp_vs_gdalwarp_source_size(&mut timings)?;
         integration_warp_vs_gdalwarp_source_size_mt(&mut timings)?;
