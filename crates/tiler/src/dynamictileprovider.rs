@@ -40,9 +40,9 @@ impl DynamicTileProvider {
     pub fn add_dir(&mut self, input: &std::path::Path) -> Result<Vec<LayerMetadata>> {
         let dir_provider = DirectoryTileProvider::new(input, self.opts.clone())?;
         let dir_layers = dir_provider.layers();
-        dir_layers.iter().for_each(|layer| {
+        for layer in dir_layers.iter() {
             self.layers.insert(layer.id, layer.clone());
-        });
+        }
 
         Ok(dir_layers)
     }
@@ -58,9 +58,9 @@ impl DynamicTileProvider {
 
         let provider = create_single_file_tile_provider(input, &self.opts)?;
         let layers = provider.layers();
-        layers.iter().for_each(|layer| {
+        for layer in layers.iter() {
             self.layers.insert(layer.id, layer.clone());
-        });
+        }
 
         Ok(layers)
     }

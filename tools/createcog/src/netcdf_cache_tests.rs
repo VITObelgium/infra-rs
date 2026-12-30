@@ -65,7 +65,9 @@ fn roundtrip(order: [usize; 3], flip: bool, block: [usize; 3]) -> Result<()> {
 
 fn assert_cached_samples(bytes: &[u8], flip: bool) {
     let actual: Vec<_> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|value| i16::from_ne_bytes([value[0], value[1]]))
         .collect();
     for (index, value) in actual.iter().enumerate() {

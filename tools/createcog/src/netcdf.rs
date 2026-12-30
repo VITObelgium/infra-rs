@@ -508,8 +508,7 @@ fn parse_time_units(units: &str) -> Option<(chrono::DateTime<chrono::Utc>, f64)>
 fn band_metadata(array: &MDArray<'_>) -> String {
     let nodata = array
         .no_data_value_as_double()
-        .map(|value| format!("<NoDataValue>{value}</NoDataValue>"))
-        .unwrap_or_default();
+        .map_or_default(|value| format!("<NoDataValue>{value}</NoDataValue>"));
     let scale = array
         .attribute("scale_factor")
         .map(|value| format!("<Scale>{}</Scale>", value.read_as_f64()))

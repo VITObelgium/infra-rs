@@ -58,7 +58,7 @@ pub fn write_raster_band<T: ArrayNum>(
 /// and geotransforms. Each buffer must contain one value per cell. Nodata and scale/offset
 /// metadata are copied per band without transforming the samples, subject to the output
 /// format's limitations (for example, GeoTIFF stores a shared nodata value).
-/// Uses GDAL when available, otherwise Terrio. Terrio NetCDF requires shared nodata and unscaled bands.
+/// Uses GDAL when available, otherwise Terrio. Terrio `NetCDF` requires shared nodata and unscaled bands.
 pub fn write_raster_bands<T: ArrayNum>(path: impl AsRef<Path>, bands: &[(&GeoReference, &[T])], options: WriteRasterOptions) -> Result<()> {
     validate_bands(bands)?;
     cfg_select! {
