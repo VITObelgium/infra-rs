@@ -250,6 +250,16 @@ pub fn warp_cli(
     Ok(())
 }
 
+struct ImageTransformer(*mut c_void);
+
+impl Drop for ImageTransformer {
+    fn drop(&mut self) {
+        // SAFETY: this guard owns a checked GDALCreateGenImgProjTransformer
+        // result; GDALSuggestedWarpOutput only borrows it for the call.
+        unsafe { gdal_sys::GDALDestroyGenImgProjTransformer(self.0) };
+    }
+}
+
 pub fn warp_georeference(georef: &GeoReference, opts: &WarpOptions) -> Result<GeoReference> {
     if georef.projection().is_empty() {
         return Err(Error::InvalidArgument(
@@ -272,7 +282,7 @@ pub fn warp_georeference(georef: &GeoReference, opts: &WarpOptions) -> Result<Ge
     // We do that by omitting the destination dataset handle (setting it to nullptr).
     unsafe {
         let target_srs = std::ffi::CString::new(target_projection.clone())?;
-        let transformer_arg = gdalinterop::check_pointer(
+        let transformer = ImageTransformer(gdalinterop::check_pointer(
             gdal_sys::GDALCreateGenImgProjTransformer(
                 src_ds.c_dataset(),
                 std::ptr::null_mut(),
@@ -283,7 +293,7 @@ pub fn warp_georeference(georef: &GeoReference, opts: &WarpOptions) -> Result<Ge
                 0,
             ),
             "Failed to create projection transformer",
-        )?;
+        )?);
 
         let mut target_transform: gdal::GeoTransform = [0.0; 6];
         let mut rows: std::ffi::c_int = 0;
@@ -292,29 +302,48 @@ pub fn warp_georeference(georef: &GeoReference, opts: &WarpOptions) -> Result<Ge
         let warp_rc = gdal_sys::GDALSuggestedWarpOutput(
             src_ds.c_dataset(),
             Some(gdal_sys::GDALGenImgProjTransform),
-            transformer_arg,
+            transformer.0,
             target_transform.as_mut_ptr(),
             &mut cols,
             &mut rows,
         );
 
-        gdal_sys::GDALDestroyGenImgProjTransformer(transformer_arg);
+        check_rc(warp_rc)?;
+        Ok(GeoReference::new(
+            target_projection,
+            RasterSize::with_rows_cols(Rows(rows), Columns(cols)),
+            target_transform.into(),
+            georef.nodata(),
+            None,
+        ))
+    }
+}
 
-        match crate::gdalinterop::check_rc(warp_rc) {
-            Ok(_) => Ok(GeoReference::new(
-                target_projection,
-                RasterSize {
-                    rows: Rows(rows),
-                    cols: Columns(cols),
-                },
-                target_transform.into(),
-                georef.nodata(),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suggested_output_failure_leaves_transformer_cleanup_to_guard() -> Result<()> {
+        let grid = |latitude| {
+            GeoReference::new(
+                "EPSG:4326",
+                RasterSize::square(2),
+                [0., 1., 0., latitude, 0., -1.].into(),
                 None,
-            )),
-            Err(e) => {
-                gdal_sys::GDALDestroyGenImgProjTransformer(transformer_arg);
-                Err(e.into())
-            }
-        }
+                None,
+            )
+        };
+        let opts = WarpOptions::default();
+        // Both CRS definitions are valid. Only sampling the grid fails because
+        // the entire footprint lies beyond the north pole.
+        // Avoid emitting a warning for every sampled point. GDAL's handler
+        // stack is thread-local and the callback has static lifetime.
+        unsafe { gdal_sys::CPLPushErrorHandler(Some(gdal_sys::CPLQuietErrorHandler)) };
+        let failed = warp_georeference(&grid(120.), &opts);
+        unsafe { gdal_sys::CPLPopErrorHandler() };
+        assert!(failed.is_err());
+        assert!(!warp_georeference(&grid(50.), &opts)?.raster_size().is_empty());
+        Ok(())
     }
 }
