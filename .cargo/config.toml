@@ -1,3 +1,7 @@
+[env]
+# Keep GDAL's intermediate rasters out of the test process's working directory.
+CPL_TMPDIR = { value = "target/tmp/gdal", relative = true }
+
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-Ctarget-feature=+crt-static,+avx2"]
 

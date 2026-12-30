@@ -2261,12 +2261,21 @@ mod tests {
         Ok(())
     }
 
+    fn prepare_cog_debug_output(name: &str) -> Result<PathBuf> {
+        // Keep the fixture directory depth so the copied QGIS project can still find workspace test data.
+        let output_dir = path!(env!("CARGO_MANIFEST_DIR") / ".." / ".." / "target" / "tmp" / "geo" / "tests" / name);
+        std::fs::create_dir_all(&output_dir)?;
+        let project_file = "CogDebug.qgz";
+        std::fs::copy(
+            testutils::geo_test_data_dir().join(name).join(project_file),
+            output_dir.join(project_file),
+        )?;
+        Ok(output_dir)
+    }
+
     #[test_log::test]
     fn create_cog_tiles_for_debugging() -> Result<()> {
-        // This test generates COG tiles from a test TIFF file and dumps the web tiles and COG tiles for zoom levels 7 and 8.
-        // The qgis project in tests/data/cog_debug can be used to visually inspect the generated web tiles with resprect to the cog tiles.
-
-        let output_dir = path!(env!("CARGO_MANIFEST_DIR") / "tests" / "data" / "cog_debug");
+        let output_dir = prepare_cog_debug_output("cog_debug")?;
         for tile_size in [256, 512] {
             let cog_path = create_unaligned_test_cog(&output_dir, tile_size)?;
 
@@ -2291,10 +2300,7 @@ mod tests {
 
     #[test_log::test]
     fn create_multiband_cog_tiles_for_debugging() -> Result<()> {
-        // This test generates COG tiles from a test TIFF file and dumps the web tiles and COG tiles for zoom levels 7 and 8.
-        // The qgis project in tests/data/cog_debug can be used to visually inspect the generated web tiles with resprect to the cog tiles.
-
-        let output_dir = path!(env!("CARGO_MANIFEST_DIR") / "tests" / "data" / "cog_debug_multiband");
+        let output_dir = prepare_cog_debug_output("cog_debug_multiband")?;
         let cog_path = testutils::workspace_test_data_dir().join("multiband_cog_interleave_tile_google_maps_compatible.tif");
         for zoom_level in 15..=17 {
             for band in 1..=5 {

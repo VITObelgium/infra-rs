@@ -1,4 +1,6 @@
 [env]
+# Keep GDAL's intermediate rasters out of the test process's working directory.
+CPL_TMPDIR = { value = "target/tmp/gdal", relative = true }
 GDAL_STATIC = "1"
 GDAL_HOME = { value = "target/vcpkg/installed/@CARGO_VCPKG_TRIPLET@", relative = true }
 PKG_CONFIG = { value = "target/vcpkg/installed/@CARGO_VCPKG_HOST_TRIPLET@/tools/pkgconf/pkgconf", relative = true }
