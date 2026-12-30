@@ -511,8 +511,7 @@ fn band_metadata(array: &MDArray<'_>) -> String {
         .map_or_default(|value| format!("<NoDataValue>{value}</NoDataValue>"));
     let scale = array
         .attribute("scale_factor")
-        .map(|value| format!("<Scale>{}</Scale>", value.read_as_f64()))
-        .unwrap_or_default();
+        .map_or_default(|value| format!("<Scale>{}</Scale>", value.read_as_f64()));
     let offset = array
         .attribute("add_offset")
         .map(|value| format!("<Offset>{}</Offset>", value.read_as_f64()))
