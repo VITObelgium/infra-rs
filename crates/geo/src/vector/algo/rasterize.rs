@@ -5,7 +5,7 @@ use inf::allocate::{self, AlignedVec};
 
 use crate::{
     ArrayNum, Error, GeoReference, Result, gdalinterop,
-    raster::{self, formats},
+    raster::formats,
     vector::{BurnValue, gdalio},
 };
 
@@ -108,27 +108,31 @@ pub fn rasterize_ds_with_cli_options<T: ArrayNum + GdalType>(
 ) -> Result<(GeoReference, AlignedVec<T>)> {
     let gdal_options = RasterizeOptionsWrapper::new(options)?;
 
-    let data = allocate::aligned_vec_filled_with(meta.nodata_as::<T>()?.unwrap_or(T::zero()), meta.rows() * meta.columns());
-    let mut mem_ds = raster::formats::gdal::create_in_memory_dataset_with_data::<T>(meta, &data)?;
-
-    raster::formats::gdal::metadata_to_dataset_band(&mut mem_ds, meta, 1)?;
+    if meta.rows().count() <= 0 || meta.columns().count() <= 0 {
+        return Err(Error::InvalidArgument("Raster dimensions must be positive".into()));
+    }
+    let initial_value = meta.nodata_as::<T>()?.unwrap_or(T::zero());
+    let mut data = allocate::aligned_vec_filled_with(initial_value, meta.raster_size().cell_count());
+    let mem_ds = formats::gdal::BorrowedMemDataset::new(meta, &mut data)?;
 
     let mut usage_error: std::ffi::c_int = gdal_sys::CPLErr::CE_None as std::ffi::c_int;
-    unsafe {
+    let result = unsafe {
         gdal_sys::GDALRasterize(
             std::ptr::null_mut(),
-            mem_ds.c_dataset(),
+            mem_ds.dataset().c_dataset(),
             ds.c_dataset(),
             gdal_options.c_options(),
             &mut usage_error,
-        );
-    }
+        )
+    };
 
     if usage_error == gdalinterop::TRUE {
         return Err(Error::InvalidArgument("Vector rasterize: invalid arguments".to_string()));
     }
 
-    let meta = formats::gdal::read_band_metadata(&mem_ds, 1)?;
+    gdalinterop::check_pointer(result, "GDALRasterize")?;
+    let meta = formats::gdal::read_band_metadata(mem_ds.dataset(), 1)?;
+    mem_ds.close()?;
     Ok((meta, data))
 }
 
@@ -205,5 +209,35 @@ impl RasterizeOptionsWrapper {
 impl Drop for RasterizeOptionsWrapper {
     fn drop(&mut self) {
         unsafe { gdal_sys::GDALRasterizeOptionsFree(self.c_options()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CellSize, Point, RasterSize};
+    use gdal::vector::LayerAccess;
+
+    #[test]
+    fn returns_burned_pixels_from_borrowed_dataset() -> Result<()> {
+        let mut source = gdalio::dataset::create_in_memory()?;
+        let srs = gdal::spatial_ref::SpatialRef::from_epsg(4326)?;
+        let mut layer = source.create_layer(gdal::vector::LayerOptions {
+            name: "points",
+            srs: Some(&srs),
+            ty: gdal::vector::OGRwkbGeometryType::wkbPoint,
+            ..Default::default()
+        })?;
+        layer.create_feature(gdal::vector::Geometry::from_wkt("POINT (1.5 0.5)")?)?;
+        let meta = GeoReference::with_top_left_origin(
+            "EPSG:4326",
+            RasterSize::square(2),
+            Point::new(0., 2.),
+            CellSize::square(1.),
+            Some(255_u8),
+        );
+        let (_, data) = rasterize_ds_with_cli_options::<u8>(&source, &meta, &["-burn".into(), "7".into()])?;
+        assert_eq!(data.as_slice(), &[255, 255, 255, 7]);
+        Ok(())
     }
 }

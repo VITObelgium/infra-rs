@@ -3,6 +3,7 @@ use gdal::{Metadata as _, cpl::CslStringList, errors::GdalError, raster::GdalTyp
 use num::NumCast;
 use std::{
     ffi::{CString, c_void},
+    marker::PhantomData,
     mem::MaybeUninit,
     path::{Path, PathBuf},
 };
@@ -344,6 +345,72 @@ pub fn create_in_memory_dataset(size: RasterSize) -> Result<gdal::Dataset> {
     Ok(mem_driver.create(PathBuf::from("in_mem"), size.cols.count() as usize, size.rows.count() as usize, 0)?)
 }
 
+/// A single-band GDAL MEM destination that writes directly into borrowed pixels.
+/// Close or drop it before accessing the pixels again.
+///
+/// ```compile_fail,E0499
+/// use geo::{GeoReference, RasterSize, raster::formats::gdal::BorrowedMemDataset};
+/// let meta = GeoReference::without_spatial_reference(RasterSize::square(2), None);
+/// let mut pixels = [0_u8; 4];
+/// let _ds = BorrowedMemDataset::new(&meta, &mut pixels).unwrap();
+/// pixels.fill(1); // The implicit dataset close may still write to pixels.
+/// ```
+pub struct BorrowedMemDataset<'a, T> {
+    ds: gdal::Dataset,
+    _pixels: PixelBorrow<'a, T>,
+}
+
+struct PixelBorrow<'a, T>(PhantomData<&'a mut [T]>);
+
+// PhantomData alone permits the borrow to end at last use. Drop keeps it live
+// until after the preceding dataset field has flushed its pending writes.
+impl<T> Drop for PixelBorrow<'_, T> {
+    fn drop(&mut self) {}
+}
+
+impl<'a, T: ArrayNum> BorrowedMemDataset<'a, T> {
+    /// Borrows an initialized, contiguous row-major band without copying it.
+    pub fn new(meta: &GeoReference, pixels: &'a mut [T]) -> Result<Self> {
+        let (cols, rows) = (meta.columns().count(), meta.rows().count());
+        if cols <= 0 || rows <= 0 || (cols as usize).checked_mul(rows as usize) != Some(pixels.len()) {
+            return Err(Error::InvalidArgument("Band data does not match raster dimensions".into()));
+        }
+
+        let data_type = T::gdal_ordinal();
+        let pixel_bytes = unsafe { gdal_sys::GDALGetDataTypeSizeBytes(data_type) } as usize;
+        let address = pixels.as_mut_ptr().expose_provenance();
+        if pixel_bytes == 0 || pixel_bytes != size_of::<T>() || !address.is_multiple_of(pixel_bytes) {
+            return Err(Error::InvalidArgument("Buffer does not match the GDAL pixel layout".into()));
+        }
+
+        let mut ds = create_in_memory_dataset(meta.raster_size())?;
+        let mut options = CslStringList::new();
+        options.add_string(&format!("DATAPOINTER=0x{address:x}"))?;
+        // SAFETY: The validated buffer is exclusively borrowed for the dataset's lifetime.
+        // Never expose &mut Dataset: mem::replace could detach it from that borrow.
+        check_rc(unsafe { gdal_sys::GDALAddBand(ds.c_dataset(), data_type, options.as_ptr()) })?;
+        metadata_to_dataset_band(&mut ds, meta, 1)?;
+        Ok(Self {
+            ds,
+            _pixels: PixelBorrow(PhantomData),
+        })
+    }
+
+    pub(crate) fn dataset(&self) -> &gdal::Dataset {
+        &self.ds
+    }
+
+    /// Warps into the borrowed pixels, preserving their initial values in skipped regions.
+    pub fn warp_cli(&mut self, source: &gdal::Dataset, options: &[String], key_value_options: &Vec<(String, String)>) -> Result<()> {
+        crate::raster::algo::gdal::warp_cli(source, &mut self.ds, options, key_value_options)
+    }
+
+    /// Flushes pending writes and releases the pixel borrow, reporting GDAL errors.
+    pub fn close(self) -> Result<()> {
+        Ok(self.ds.close()?)
+    }
+}
+
 /// Creates an in-memory dataset with the provided metadata.
 /// The array passed data will be used as the dataset band.
 /// Make sure the data array is the correct size and will live as long as the dataset.
@@ -529,6 +596,18 @@ fn fits_in_type(data_type: ArrayDataType, value: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_band_rejects_mismatched_storage() {
+        let meta = GeoReference::without_spatial_reference(RasterSize::square(2), None);
+        for len in [0, 3, 5] {
+            let mut pixels = vec![0_u8; len];
+            assert!(matches!(
+                BorrowedMemDataset::new(&meta, &mut pixels),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+    }
 
     #[test]
     fn open_read_only_invalid_path() {

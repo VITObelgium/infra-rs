@@ -133,7 +133,11 @@ pub fn read_raster_tile_warped<T: ArrayNum + GdalType>(
     tile_size: u32,
 ) -> Result<DenseArray<T>> {
     let bounds = tile.web_mercator_bounds();
-    let scaled_size = (tile_size * dpi_ratio as u32) as i32;
+    let scaled_size = tile_size
+        .checked_mul(u32::from(dpi_ratio))
+        .and_then(|size| i32::try_from(size).ok())
+        .filter(|&size| size > 0)
+        .ok_or_else(|| Error::InvalidArgument("Invalid warped tile size".into()))?;
 
     let projection = SpatialReference::from_epsg(crs::epsg::WGS84_WEB_MERCATOR)?;
     let dest_extent = GeoReference::with_bottom_left_origin(
@@ -158,10 +162,6 @@ pub fn read_raster_tile_warped<T: ArrayNum + GdalType>(
         formats::gdal::open_dataset_read_only(raster_path)?
     };
 
-    let meta = RasterMetadata::sized_for_type::<T>(RasterSize::square(scaled_size));
-    let data = DenseArray::filled_with_nodata(meta);
-    let mut dest_ds = raster::formats::gdal::create_in_memory_dataset_with_data::<T>(&dest_extent, data.as_ref())?;
-
     let options = vec![
         "-b".to_string(),
         band_nr.to_string(),
@@ -177,7 +177,12 @@ pub fn read_raster_tile_warped<T: ArrayNum + GdalType>(
         ("NUM_THREADS".to_string(), "ALL_CPUS".to_string()),
     ];
 
-    raster::algo::gdal::warp_cli(&src_ds, &mut dest_ds, &options, &key_value_options)?;
+    let meta = RasterMetadata::sized_for_type::<T>(RasterSize::square(scaled_size));
+    // A fully masked source region can leave the destination untouched.
+    let mut data = DenseArray::<T>::filled_with_nodata(meta);
+    let mut dest_ds = formats::gdal::BorrowedMemDataset::new(&dest_extent, data.as_mut_slice())?;
+    dest_ds.warp_cli(&src_ds, &options, &key_value_options)?;
+    dest_ds.close()?;
 
     // Avoid returning tiles containing only nodata values
     if !data.contains_data() {
@@ -445,6 +450,30 @@ fn update_band_statistics(band: &gdal::raster::RasterBand<'_>, metadata: &mut La
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warped_tile_returns_pixels_and_skips_tiles_outside_source() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("source.tif");
+        let tile = Tile { x: 0, y: 0, z: 2 };
+        let bounds = tile.web_mercator_bounds();
+        let size = 2;
+        let driver = gdal::DriverManager::get_driver_by_name("GTiff")?;
+        let mut source = driver.create_with_band_type::<u8, _>(&path, size, size, 1)?;
+        let srs = gdal::spatial_ref::SpatialRef::from_epsg(3857)?;
+        source.set_spatial_ref(&srs)?;
+        let pixel_size = bounds.width() / size as f64;
+        source.set_geo_transform(&[bounds.top_left().x(), pixel_size, 0., bounds.top_left().y(), 0., -pixel_size])?;
+        source.rasterband(1)?.fill(7., None)?;
+        source.close()?;
+
+        let result = read_raster_tile_warped::<u8>(&path, 1, tile, 1, size as u32)?;
+        assert_eq!(result.as_ref(), &[7; 4]);
+
+        let outside = read_raster_tile_warped::<u8>(&path, 1, Tile { x: 2, ..tile }, 1, size as u32)?;
+        assert!(outside.as_ref().is_empty());
+        Ok(())
+    }
 
     #[test]
     fn shared_spatial_metadata_keeps_each_bands_identity_nodata_scale_and_statistics() -> Result<()> {
