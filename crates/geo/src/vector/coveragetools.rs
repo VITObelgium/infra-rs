@@ -96,13 +96,31 @@ impl VectorBuilder {
 
     pub fn into_geojson(self) -> Result<String> {
         let ds = self.layer.into_dataset();
-        let mem_file = gdalinterop::MemoryFile::empty(std::path::Path::new("/vsimem/json_serialization.geojson"))?;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_EXPORT: AtomicU64 = AtomicU64::new(0);
+        let path = format!("/vsimem/infra-coverage-{}.geojson", NEXT_EXPORT.fetch_add(1, Ordering::Relaxed));
+        let mem_file = gdalinterop::MemoryFile::for_output(std::path::Path::new(&path))?;
 
         algo::translate_ds_to_disk(&ds, mem_file.path(), &[])?;
 
-        match std::str::from_utf8(mem_file.as_slice()?) {
-            Ok(json_data) => Ok(json_data.to_string()),
-            Err(e) => Err(Error::Runtime(format!("Failed to convert json data to utf8 ({e})"))),
-        }
+        String::from_utf8(mem_file.read()?).map_err(|e| Error::Runtime(format!("Failed to convert json data to utf8 ({e})")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_exports_keep_separate_files() {
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                scope.spawn(move || {
+                    let name = format!("coverage_{i}");
+                    let json = VectorBuilder::with_layer(&name, "EPSG:4326").unwrap().into_geojson().unwrap();
+                    assert!(json.contains(&name), "{json}");
+                });
+            }
+        });
     }
 }
