@@ -2408,9 +2408,9 @@ mod tests {
         assert_eq!(web_tiles.max_zoom(), 17);
         assert_eq!(web_tiles.zoom_levels.len(), 18);
 
-        for zoom_level in 0..=14 {
+        (0..=14).into_iter().for_each(|zoom_level| {
             assert_eq!(web_tiles.zoom_levels[zoom_level].tiles.len(), 0);
-        }
+        });
 
         assert!(!web_tiles.zoom_levels[15].tile_aligned);
         assert!(!web_tiles.zoom_levels[16].tile_aligned);

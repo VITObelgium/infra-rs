@@ -1,5 +1,5 @@
 use std::{
-    ffi::{CString, c_char, c_double, c_int, c_void},
+    ffi::{CString, c_char, c_int, c_void},
     path::Path,
 };
 
@@ -31,7 +31,37 @@ impl Default for GdalWarpOptions {
     }
 }
 
+struct WarpOptionsHandle(*mut gdal_sys::GDALWarpOptions);
+
+impl Drop for WarpOptionsHandle {
+    fn drop(&mut self) {
+        // SAFETY: GDAL owns the option list, band mappings, nodata arrays and cloned cutline.
+        unsafe { gdal_sys::GDALDestroyWarpOptions(self.0) };
+    }
+}
+
+struct WarpOperation(gdal_sys::GDALWarpOperationH);
+
+impl Drop for WarpOperation {
+    fn drop(&mut self) {
+        // SAFETY: This guard owns one successful GDALCreateWarpOperation result.
+        unsafe { gdal_sys::GDALDestroyWarpOperation(self.0) };
+    }
+}
+
 pub fn warp(src_ds: &gdal::Dataset, dst_ds: &gdal::Dataset, options: &GdalWarpOptions) -> Result<()> {
+    if let Some(poly) = &options.clip_polygon
+        && poly.geometry_type() != gdal_sys::OGRwkbGeometryType::wkbPolygon
+    {
+        return Err(Error::InvalidArgument(
+            "Warp clip polygon geometry type must be a polygon".to_string(),
+        ));
+    }
+
+    let src_nodata = src_ds.rasterband(1)?.no_data_value();
+    let dst_band = dst_ds.rasterband(1)?;
+    let dst_nodata = dst_band.no_data_value();
+
     let mut str_options = CslStringList::new();
     if options.all_cpus {
         str_options.add_string("NUM_THREADS=ALL_CPUS")?;
@@ -43,83 +73,58 @@ pub fn warp(src_ds: &gdal::Dataset, dst_ds: &gdal::Dataset, options: &GdalWarpOp
         }
     }
 
+    // SAFETY: Both datasets outlive the synchronous warp. Declare the operation last
+    // so it is destroyed before the transformer and options on every exit path.
     unsafe {
-        let warp_options = gdal_sys::GDALCreateWarpOptions();
-        (*warp_options).papszWarpOptions = gdal_sys::CSLDuplicate(str_options.as_ptr());
-        (*warp_options).hSrcDS = src_ds.c_dataset();
-        (*warp_options).hDstDS = dst_ds.c_dataset();
-        (*warp_options).hDstDS = dst_ds.c_dataset();
-        (*warp_options).nBandCount = 1;
-        (*warp_options).panSrcBands =
-            gdal_sys::CPLMalloc(std::mem::size_of::<c_int>() * (*warp_options).nBandCount as usize).cast::<c_int>();
-        (*warp_options).panSrcBands.wrapping_add(0).write(1); // warpOptions->panSrcBands[0]   = 1;
-        (*warp_options).panDstBands =
-            gdal_sys::CPLMalloc(std::mem::size_of::<c_int>() * (*warp_options).nBandCount as usize).cast::<c_int>();
-        (*warp_options).panDstBands.wrapping_add(0).write(1); // warpOptions->panDstBands[0]   = 1;
-        (*warp_options).pfnTransformer = Some(gdal_sys::GDALGenImgProjTransform);
-        (*warp_options).eResampleAlg = options.resample_algo.to_gdal();
+        let warp_options = WarpOptionsHandle(gdalinterop::check_pointer(
+            gdal_sys::GDALCreateWarpOptions(),
+            "GDALCreateWarpOptions",
+        )?);
+        let opts = warp_options.0;
+        (*opts).papszWarpOptions = str_options.into_ptr();
+        (*opts).hSrcDS = src_ds.c_dataset();
+        (*opts).hDstDS = dst_ds.c_dataset();
+        gdal_sys::GDALWarpInitDefaultBandMapping(opts, 1);
+        (*opts).pfnTransformer = Some(gdal_sys::GDALGenImgProjTransform);
+        (*opts).eResampleAlg = options.resample_algo.to_gdal();
 
-        if let Some(poly) = options.clip_polygon.as_ref() {
-            if poly.geometry_type() != gdal_sys::OGRwkbGeometryType::wkbPolygon {
-                return Err(Error::InvalidArgument(
-                    "Warp clip polygon geometry type must be a polygon".to_string(),
-                ));
-            }
-            (*warp_options).hCutline = poly.c_geometry();
+        if let Some(poly) = &options.clip_polygon {
+            (*opts).hCutline = gdalinterop::check_pointer(gdal_sys::OGR_G_Clone(poly.c_geometry()), "OGR_G_Clone")?;
         }
-
         if let Some(clip_dist) = options.clip_blend_distance {
-            (*warp_options).dfCutlineBlendDist = clip_dist;
+            (*opts).dfCutlineBlendDist = clip_dist;
+        }
+        if let Some(value) = src_nodata {
+            gdal_sys::GDALWarpInitSrcNoDataReal(opts, value);
+        }
+        if let Some(value) = dst_nodata {
+            gdal_sys::GDALWarpInitDstNoDataReal(opts, value);
         }
 
-        let dst_band = src_ds.rasterband(1)?;
-
-        let band_size = (*warp_options).nBandCount as usize * std::mem::size_of::<c_double>();
-        if let Some(src_nodata_value) = dst_band.no_data_value() {
-            // will get freed by gdal
-            (*warp_options).padfSrcNoDataReal = gdal_sys::CPLMalloc(band_size).cast::<c_double>();
-            // C++ equivalent: padfSrcNoDataReal[0] = src_nodata_value;
-            (*warp_options).padfSrcNoDataReal.wrapping_add(0).write(src_nodata_value);
-        }
-
-        if let Some(dst_nodata_value) = dst_ds.rasterband(1)?.no_data_value() {
-            // will get freed by gdal
-            (*warp_options).padfDstNoDataReal = gdal_sys::CPLMalloc(band_size).cast::<c_double>();
-            // C++ equivalent: padfDstNoDataReal[0] = dstNodataValue.value();
-            (*warp_options).padfDstNoDataReal.wrapping_add(0).write(dst_nodata_value);
-        }
-
-        const FALSE: i32 = 0;
-
-        (*warp_options).pTransformerArg = gdal_sys::GDALCreateGenImgProjTransformer(
-            src_ds.c_dataset(),
-            std::ptr::null_mut(),
-            dst_ds.c_dataset(),
-            std::ptr::null_mut(),
-            FALSE,
-            0.0,
-            0,
-        );
-
-        if (*warp_options).pTransformerArg.is_null() {
-            return Err(Error::Runtime("Failed to create transformer".to_string()));
-        }
-
-        let operation = gdal_sys::GDALCreateWarpOperation(warp_options);
-        if operation.is_null() {
-            return Err(Error::Runtime("Failed to create warp operation".to_string()));
-        }
-
+        let transformer = ImageTransformer(gdalinterop::check_pointer(
+            gdal_sys::GDALCreateGenImgProjTransformer(
+                src_ds.c_dataset(),
+                std::ptr::null(),
+                dst_ds.c_dataset(),
+                std::ptr::null(),
+                0,
+                0.0,
+                0,
+            ),
+            "GDALCreateGenImgProjTransformer",
+        )?);
+        (*opts).pTransformerArg = transformer.0;
+        let operation = WarpOperation(gdalinterop::check_pointer(
+            gdal_sys::GDALCreateWarpOperation(opts),
+            "GDALCreateWarpOperation",
+        )?);
         check_rc(gdal_sys::GDALChunkAndWarpImage(
-            operation,
+            operation.0,
             0,
             0,
             dst_band.x_size() as i32,
             dst_band.y_size() as i32,
         ))?;
-
-        gdal_sys::GDALDestroyGenImgProjTransformer((*warp_options).pTransformerArg);
-        gdal_sys::GDALDestroyWarpOptions(warp_options);
     }
 
     Ok(())
@@ -255,7 +260,7 @@ struct ImageTransformer(*mut c_void);
 impl Drop for ImageTransformer {
     fn drop(&mut self) {
         // SAFETY: this guard owns a checked GDALCreateGenImgProjTransformer
-        // result; GDALSuggestedWarpOutput only borrows it for the call.
+        // result; the warp and suggested-output APIs only borrow it.
         unsafe { gdal_sys::GDALDestroyGenImgProjTransformer(self.0) };
     }
 }
@@ -322,6 +327,49 @@ pub fn warp_georeference(georef: &GeoReference, opts: &WarpOptions) -> Result<Ge
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warp_reuses_cutline_after_success_and_failure() -> Result<()> {
+        let driver = gdal::DriverManager::get_driver_by_name("MEM")?;
+        let transform = [0., 1., 0., 2., 0., -1.];
+        let mut src = driver.create("", 2, 2, 1)?;
+        src.set_geo_transform(&transform)?;
+        src.rasterband(1)?.set_no_data_value(Some(255.))?;
+        src.rasterband(1)?.fill(7., None)?;
+        let mut dst = driver.create("", 2, 2, 1)?;
+        dst.set_geo_transform(&transform)?;
+        dst.rasterband(1)?.set_no_data_value(Some(0.))?;
+        let options = GdalWarpOptions {
+            clip_polygon: Some(gdal::vector::Geometry::from_wkt("POLYGON ((0 0,1 0,1 2,0 2,0 0))")?),
+            all_cpus: false,
+            ..Default::default()
+        };
+
+        // The VRT opens successfully but fails on the first read, after operation creation.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("broken.vrt");
+        std::fs::write(
+            &path,
+            r#"<VRTDataset rasterXSize="2" rasterYSize="2">
+            <GeoTransform>0,1,0,2,0,-1</GeoTransform>
+            <VRTRasterBand dataType="Byte" band="1"><SimpleSource>
+                <SourceFilename relativeToVRT="1">missing.tif</SourceFilename><SourceBand>1</SourceBand>
+                <SrcRect xOff="0" yOff="0" xSize="2" ySize="2"/>
+                <DstRect xOff="0" yOff="0" xSize="2" ySize="2"/>
+            </SimpleSource></VRTRasterBand></VRTDataset>"#,
+        )?;
+        let broken = gdal::Dataset::open(&path)?;
+        for _ in 0..3 {
+            unsafe { gdal_sys::CPLPushErrorHandler(Some(gdal_sys::CPLQuietErrorHandler)) };
+            let failed = warp(&broken, &dst, &options);
+            unsafe { gdal_sys::CPLPopErrorHandler() };
+            assert!(failed.is_err());
+            dst.rasterband(1)?.fill(0., None)?;
+            warp(&src, &dst, &options)?;
+            assert_eq!(dst.rasterband(1)?.read_band_as::<u8>()?.data(), &[7, 0, 7, 0]);
+        }
+        Ok(())
+    }
 
     #[test]
     fn suggested_output_failure_leaves_transformer_cleanup_to_guard() -> Result<()> {
