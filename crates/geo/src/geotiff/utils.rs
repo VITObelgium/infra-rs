@@ -4,7 +4,7 @@ use crate::{
     Array, ArrayNum, Cell, CellSize, Columns, DenseArray, GeoReference, RasterSize, RasterWindow, Result, Rows,
     densearrayiterators::{DenserRasterWindowIterator, DenserRasterWindowIteratorMut},
     geotiff::{GeoTiffMetadata, TiffChunkLocation, io, tileio},
-    raster::intersection::{CutOut, intersect_georeference},
+    raster::intersection::CutOut,
 };
 
 macro_rules! impl_horizontal_unpredictable_for_int {
@@ -160,38 +160,21 @@ pub fn merge_tile_chunk_into_buffer<T: ArrayNum>(
 pub fn merge_strip_chunks_into_buffer<T: ArrayNum>(
     meta: &GeoTiffMetadata,
     geo_reference: &GeoReference, // The georeference of the provided buffer
-    rows_per_strip: u32,
-    tile_sources: &[(TiffChunkLocation, GeoReference, bool)],
+    strips: impl Iterator<Item = (TiffChunkLocation, RasterSize, CutOut)>,
     tiff_file: &mut (impl Read + Seek),
     buffer: &mut [T],
 ) -> Result<()> {
-    let cols_in_source_raster = meta.geo_reference.raster_size().cols.count() as usize;
-    let mut strip_buffer = vec![T::zero(); rows_per_strip as usize * cols_in_source_raster];
-
-    for (chunk_location, chunk_geo_reference, final_strip_in_file) in tile_sources {
-        if chunk_location.is_sparse() {
-            continue; // Skip sparse chunks, they are already filled with nodata
-        }
-
-        let cutout = intersect_georeference(chunk_geo_reference, geo_reference)?;
-        let strip_length = if *final_strip_in_file {
-            chunk_geo_reference.rows().count() as usize * cols_in_source_raster
-        } else {
-            strip_buffer.len()
-        };
-
-        if strip_length == 0 {
-            continue;
-        }
-
+    let mut strip_buffer = Vec::new();
+    for (chunk_location, size, cutout) in strips {
+        strip_buffer.resize(size.cell_count(), T::zero());
         io::read_chunk_data_into_buffer(
-            chunk_location,
-            rows_per_strip,
-            geo_reference.nodata(),
+            &chunk_location,
+            size.cols.count() as u32,
+            meta.geo_reference.nodata(),
             meta.compression,
             meta.predictor,
             tiff_file,
-            &mut strip_buffer[..strip_length],
+            &mut strip_buffer,
         )?;
 
         let dest_window = RasterWindow::new(
@@ -205,7 +188,7 @@ pub fn merge_strip_chunks_into_buffer<T: ArrayNum>(
         );
 
         let dest_iterator = DenserRasterWindowIteratorMut::from_buffer(buffer, geo_reference.raster_size(), dest_window);
-        let src_iterator = DenserRasterWindowIterator::from_buffer(&strip_buffer, chunk_geo_reference.raster_size(), src_window);
+        let src_iterator = DenserRasterWindowIterator::from_buffer(&strip_buffer, size, src_window);
         for (dest, source) in dest_iterator.zip(src_iterator) {
             *dest = source;
         }

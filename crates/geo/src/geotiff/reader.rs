@@ -1,7 +1,7 @@
 use crate::geotiff::utils;
 use crate::raster::intersection::{CutOut, intersect_georeference};
 use crate::{
-    ArrayInterop, ArrayMetadata, ArrayNum, Cell, DenseArray, GeoReference, RasterSize, Rows,
+    ArrayInterop, ArrayMetadata, ArrayNum, DenseArray, GeoReference, RasterSize, Rows,
     geotiff::{BandIndex, FIRST_BAND, GeoTiffMetadata, io},
 };
 
@@ -53,6 +53,24 @@ pub struct GeoTiffReader {
 }
 
 impl TiffOverview {
+    pub(super) fn geo_reference(&self, full: &GeoReference) -> Result<GeoReference> {
+        let size = self.raster_size;
+        if size.cols.count() <= 0 || size.rows.count() <= 0 {
+            return Err(Error::InvalidArgument("Invalid GeoTIFF overview dimensions".into()));
+        }
+        // Preserve the outer corners, including for rounded dimensions and rotated grids.
+        let x = full.columns().count() as f64 / size.cols.count() as f64;
+        let y = full.rows().count() as f64 / size.rows.count() as f64;
+        let [x0, a, b, y0, c, d] = full.geo_transform().coefficients();
+        Ok(GeoReference::new(
+            full.projection(),
+            size,
+            [x0, a * x, b * y, y0, c * x, d * y].into(),
+            full.nodata(),
+            full.scale(),
+        ))
+    }
+
     fn band_chunks(&self, meta: &GeoTiffMetadata, band: BandIndex) -> Result<&[TiffChunkLocation]> {
         if meta.interleave == crate::geotiff::metadata::Interleave::Pixel {
             return Err(Error::InvalidArgument("Pixel-interleaved GeoTIFF reads are unsupported".into()));
@@ -144,7 +162,7 @@ impl GeoTiffReader {
         overview: &TiffOverview,
         rows_per_strip: u32,
     ) -> Result<DenseArray<T, M>> {
-        let raster_size = self.meta.geo_reference.raster_size();
+        let raster_size = overview.raster_size;
         let mut data = allocate::AlignedVecUnderConstruction::new(raster_size.cell_count());
         let georef =
             self.read_striped_raster_band_into_buffer::<T, M>(band_index, overview, rows_per_strip, unsafe { data.as_slice_mut() })?;
@@ -159,10 +177,16 @@ impl GeoTiffReader {
         buffer: &mut [T],
     ) -> Result<M> {
         let chunks = overview.band_chunks(&self.meta, band_index)?;
-        let geo_ref = self.meta.geo_reference.clone();
+        let geo_ref = overview.geo_reference(&self.meta.geo_reference)?;
         let strip_size = geo_ref.columns().count() as usize * rows_per_strip as usize;
         for (stripe_offset, stripe_buf) in chunks.iter().zip(buffer.chunks_mut(strip_size)) {
-            Self::read_chunk_data_into_buffer_as(&self.meta, stripe_offset, &mut self.tiff_file, stripe_buf)?;
+            Self::read_chunk_data_into_buffer_as(
+                &self.meta,
+                geo_ref.columns().count() as u32,
+                stripe_offset,
+                &mut self.tiff_file,
+                stripe_buf,
+            )?;
         }
 
         Ok(M::with_geo_reference(geo_ref))
@@ -277,7 +301,8 @@ impl GeoTiffReader {
 
         if let Some(overview) = meta.overviews.get(overview_index) {
             let chunks = overview.band_chunks(meta, band_index)?;
-            let intersection = intersect_georeference(&meta.geo_reference, extent)?;
+            let grid = overview.geo_reference(&meta.geo_reference)?;
+            let intersection = intersect_georeference(&grid, extent)?;
             if intersection.rows == 0 || intersection.cols == 0 {
                 buffer.fill(nodata);
                 return Ok(M::with_geo_reference(extent.clone()));
@@ -300,15 +325,20 @@ impl GeoTiffReader {
                     return Ok(M::with_geo_reference(extent.clone()));
                 }
                 ChunkDataLayout::Striped(rows_per_strip) => {
-                    let chunk_tiles = Self::calculate_chunk_strips_for_extent(
-                        chunks,
-                        overview.raster_size,
-                        overview_index,
-                        &meta.geo_reference,
-                        &intersection,
-                        rows_per_strip,
-                    )?;
-                    utils::merge_strip_chunks_into_buffer(meta, extent, rows_per_strip, &chunk_tiles, reader, buffer)?;
+                    let strips = Self::chunk_range(intersection.src_row_offset, intersection.rows, rows_per_strip).map(|index| {
+                        let row = index as i32 * rows_per_strip as i32;
+                        let height = (grid.rows().count() - row).min(rows_per_strip as i32);
+                        let start = row.max(intersection.src_row_offset);
+                        let end = (row + height).min(intersection.src_row_offset + intersection.rows);
+                        let cut = CutOut {
+                            src_row_offset: start - row,
+                            dst_row_offset: intersection.dst_row_offset + (start - intersection.src_row_offset),
+                            rows: end - start,
+                            ..intersection
+                        };
+                        (chunks[index], RasterSize::with_rows_cols(Rows(height), grid.columns()), cut)
+                    });
+                    utils::merge_strip_chunks_into_buffer(meta, extent, strips, reader, buffer)?;
                     return Ok(M::with_geo_reference(extent.clone()));
                 }
             }
@@ -319,12 +349,11 @@ impl GeoTiffReader {
 
     fn read_chunk_data_into_buffer_as<T: ArrayNum>(
         meta: &GeoTiffMetadata,
+        row_length: u32,
         chunk: &TiffChunkLocation,
         tiff_file: &mut File,
         chunk_data: &mut [T],
     ) -> Result<()> {
-        let row_length = meta.chunk_row_length();
-
         if T::TYPE != meta.data_type {
             return Err(Error::InvalidArgument(format!(
                 "Tile data type mismatch: expected {:?}, got {:?}",
@@ -379,50 +408,6 @@ impl GeoTiffReader {
         }
         tiles
     }
-
-    /// Calculates the chunks needed and their location in the cutout area
-    fn calculate_chunk_strips_for_extent(
-        chunks: &[TiffChunkLocation],
-        size: RasterSize,
-        overview_index: usize,        // index of the overview to use, 0 is full resolution
-        geo_reference: &GeoReference, // georeference of the full cog image
-        window: &CutOut,
-        rows_per_strip: u32,
-    ) -> Result<Vec<(TiffChunkLocation, GeoReference, bool)>> {
-        let mut chunk_tiles = Vec::default();
-
-        let cell_size = geo_reference.cell_size() / (overview_index as f64 + 1.0);
-        let geo_ref_overview = utils::change_georef_cell_size(geo_reference, cell_size);
-
-        let number_of_strips = chunks.len();
-
-        for strip in Self::chunk_range(window.src_row_offset, window.rows, rows_per_strip) {
-            let strip = strip as i32;
-            let rows_per_strip = rows_per_strip as i32;
-            let current_source_cell = Cell::from_row_col(strip * rows_per_strip, 0);
-            // Calculate the actual height of this chunk (may be smaller at the edges)
-            let chunk_height = Rows(if current_source_cell.row + rows_per_strip > size.rows.count() {
-                debug_assert!(strip + 1 == number_of_strips as i32);
-                size.rows.count() - current_source_cell.row
-            } else {
-                rows_per_strip
-            });
-
-            let lower_left_cell = Cell::from_row_col(current_source_cell.row + chunk_height.count() - 1, current_source_cell.col);
-
-            let chunk_geo_ref = GeoReference::with_bottom_left_origin(
-                String::default(),
-                RasterSize::with_rows_cols(chunk_height, geo_reference.columns()),
-                geo_ref_overview.cell_lower_left(lower_left_cell),
-                cell_size,
-                Option::<f64>::None,
-            );
-
-            chunk_tiles.push((chunks[strip as usize], chunk_geo_ref, strip == number_of_strips as i32 - 1));
-        }
-
-        Ok(chunk_tiles)
-    }
 }
 
 #[cfg(test)]
@@ -475,6 +460,25 @@ mod region_tests {
                     .collect(),
             }],
         }
+    }
+
+    #[test]
+    fn overview_scales_both_affine_basis_vectors() -> Result<()> {
+        let full = GeoReference::new(
+            "",
+            RasterSize::with_rows_cols(Rows(12), crate::Columns(8)),
+            [10., 2., 0.5, 20., 0.25, -3.].into(),
+            None,
+            None,
+        );
+        let level = TiffOverview {
+            raster_size: RasterSize::square(4),
+            chunk_locations: vec![],
+        };
+        let grid = level.geo_reference(&full)?;
+        assert_eq!(grid.geo_transform().coefficients(), [10., 4., 1.5, 20., 0.5, -9.]);
+        assert_eq!(grid.bottom_right(), full.bottom_right());
+        Ok(())
     }
 
     #[test]
@@ -575,6 +579,90 @@ mod strip_tests {
     use crate::array::Array;
 
     use super::*;
+
+    #[cfg(feature = "gdal")]
+    #[test]
+    fn overview_grids_and_edge_windows_match_gdal() -> Result<()> {
+        use crate::{CellSize, Point};
+        for (width, height) in [(64u32, 48u32), (67, 53)] {
+            for tiled in [false, true] {
+                let file = tempfile::NamedTempFile::new()?;
+                {
+                    let mut encoder = TiffEncoder::new(file.reopen()?)?;
+                    for factor in [1, 2, 4] {
+                        let (w, h) = (width.div_ceil(factor), height.div_ceil(factor));
+                        let mut dir = encoder.image_directory()?;
+                        dir.write_tag(Tag::ImageWidth, w)?;
+                        dir.write_tag(Tag::ImageLength, h)?;
+                        dir.write_tag(Tag::BitsPerSample, 8u16)?;
+                        dir.write_tag(Tag::SamplesPerPixel, 1u16)?;
+                        dir.write_tag(Tag::PhotometricInterpretation, 1u16)?;
+                        dir.write_tag(Tag::Compression, 1u16)?;
+                        if factor == 1 {
+                            dir.write_tag(Tag::ModelPixelScaleTag, [2., 3., 0.])?;
+                            dir.write_tag(Tag::ModelTiepointTag, [0., 0., 0., 10., 200., 0.])?;
+                        } else {
+                            dir.write_tag(Tag::Unknown(254), 1u32)?;
+                        }
+                        let (bw, bh, offset_tag, count_tag) = if tiled {
+                            dir.write_tag(Tag::TileWidth, 16u32)?;
+                            dir.write_tag(Tag::TileLength, 16u32)?;
+                            (16, 16, Tag::TileOffsets, Tag::TileByteCounts)
+                        } else {
+                            dir.write_tag(Tag::RowsPerStrip, 8u32)?;
+                            (w, 8, Tag::StripOffsets, Tag::StripByteCounts)
+                        };
+                        let mut offsets = Vec::new();
+                        let mut counts = Vec::new();
+                        for y in (0..h).step_by(bh as usize) {
+                            for x in (0..w).step_by(bw as usize) {
+                                let rows = if tiled { bh } else { bh.min(h - y) };
+                                let pixels: Vec<_> = (0..bw * rows)
+                                    .map(|i| (1 + ((y + i / bw) * w + x + i % bw + factor) % 250) as u8)
+                                    .collect();
+                                offsets.push(dir.write_data(pixels.as_slice())? as u32);
+                                counts.push(bw * rows);
+                            }
+                        }
+                        dir.write_tag(offset_tag, offsets.as_slice())?;
+                        dir.write_tag(count_tag, counts.as_slice())?;
+                        dir.finish()?;
+                    }
+                }
+                let dataset = gdal::Dataset::open(file.path())?;
+                let band = dataset.rasterband(1)?;
+                let mut reader = GeoTiffReader::from_file(file.path())?;
+                for level in [1, 2] {
+                    let expected = band.overview(level - 1)?.read_band_as::<u8>()?;
+                    let (w, h) = expected.shape();
+                    let [x, dx, _, y, _, dy] = dataset.geo_transform()?;
+                    let dx = dx * width as f64 / w as f64;
+                    let dy = dy * height as f64 / h as f64;
+                    let full = reader.read_overview_band_as::<u8, GeoReference>(level, FIRST_BAND)?;
+                    assert_eq!(full.as_slice(), expected.data());
+                    assert_eq!(full.metadata().geo_transform().coefficients(), [x, dx, 0., y, 0., dy]);
+                    // The last two rows can be only part of a short final strip.
+                    let window = GeoReference::with_top_left_origin(
+                        "",
+                        RasterSize::square(2),
+                        Point::new(x + (w - 2) as f64 * dx, y + (h - 2) as f64 * dy),
+                        CellSize::new(dx, dy),
+                        None::<f64>,
+                    );
+                    let mut buf = [MaybeUninit::new(0u8); 4];
+                    let result = reader.read_overview_region_into_buffer::<u8, GeoReference>(level, FIRST_BAND, &window, &mut buf)?;
+                    assert_eq!(result, window);
+                    let end = w * h;
+                    // SAFETY: The buffer was initialized before the read.
+                    assert_eq!(
+                        buf.map(|v| unsafe { v.assume_init() }),
+                        [end - w - 2, end - w - 1, end - 2, end - 1].map(|i| expected.data()[i])
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn striped_layout_defaults_and_clamps_to_height_for_full_and_region_reads() -> Result<()> {

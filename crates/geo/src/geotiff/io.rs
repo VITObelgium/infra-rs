@@ -333,7 +333,7 @@ pub fn merge_overview_into_buffer<T: ArrayNum, M: ArrayMetadata>(
     assert!(band_index.get() <= meta.band_count as usize);
     debug_assert_eq!(buffer.len(), overview.raster_size.cell_count());
     let raster_size = &overview.raster_size;
-    let mut geo_reference = meta.geo_reference.clone();
+    let mut geo_reference = overview.geo_reference(&meta.geo_reference)?;
     let nodata = cast::option::<T>(geo_reference.nodata()).unwrap_or(T::NODATA);
 
     let right_edge_cols = match raster_size.cols.count() as usize % tile_size as usize {
@@ -396,8 +396,6 @@ pub fn merge_overview_into_buffer<T: ArrayNum, M: ArrayMetadata>(
         }
     }
 
-    geo_reference.set_columns(raster_size.cols);
-    geo_reference.set_rows(raster_size.rows);
     Ok(M::with_geo_reference(geo_reference))
 }
 
