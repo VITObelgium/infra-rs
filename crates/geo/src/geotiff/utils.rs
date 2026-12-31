@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::io::{Read, Seek};
 
 use crate::{
     Array, ArrayNum, Cell, CellSize, Columns, DenseArray, GeoReference, RasterSize, RasterWindow, Result, Rows,
@@ -118,7 +118,7 @@ pub fn merge_tile_chunks_into_buffer<T: ArrayNum>(
     geo_reference: &GeoReference, // The georeference of the provided buffer
     tile_size: u32,
     tile_sources: &[(TiffChunkLocation, CutOut)],
-    tiff_file: &mut File,
+    tiff_file: &mut (impl Read + Seek),
     buffer: &mut [T],
 ) -> Result<()> {
     let nodata = geo_reference.nodata();
@@ -162,7 +162,7 @@ pub fn merge_strip_chunks_into_buffer<T: ArrayNum>(
     geo_reference: &GeoReference, // The georeference of the provided buffer
     rows_per_strip: u32,
     tile_sources: &[(TiffChunkLocation, GeoReference, bool)],
-    tiff_file: &mut File,
+    tiff_file: &mut (impl Read + Seek),
     buffer: &mut [T],
 ) -> Result<()> {
     let cols_in_source_raster = meta.geo_reference.raster_size().cols.count() as usize;
