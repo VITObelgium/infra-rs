@@ -14,7 +14,7 @@ pub trait Nodata: ToPrimitive + PartialEq + PartialOrd + Sized + Copy {
 
     #[inline]
     fn is_nodata_cb(val: Self) -> bool {
-        val == Self::NODATA
+        val.is_nodata()
     }
 
     /// For importing foreign data that may contain nodata values not adhering to the predefined `Self::NODATA` value.

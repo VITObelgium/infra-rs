@@ -246,7 +246,7 @@ impl<T: ArrayNum, Metadata: ArrayMetadata> Array for DenseArray<T, Metadata> {
     }
 
     fn index_has_data(&self, index: usize) -> bool {
-        self.data[index] != T::NODATA
+        !self.data[index].is_nodata()
     }
 
     fn masked_data(&self) -> Vec<Option<T>> {
@@ -432,6 +432,37 @@ mod tests {
     use crate::{Nodata, testutils::compare_fp_vectors};
 
     use super::*;
+
+    #[test]
+    fn nodata_queries_agree_for_every_pixel_type() {
+        fn check<T: ArrayNum>() {
+            let valid = T::zero();
+            let meta = RasterMetadata::sized_for_type::<T>(RasterSize::with_rows_cols(Rows(1), Columns(2)));
+            let raster = DenseArray::new(meta, allocate::aligned_vec_from_slice(&[valid, T::NODATA])).unwrap();
+            let expected = [Some(valid), None];
+            for (i, value) in expected.into_iter().enumerate() {
+                assert_eq!(raster.value(i), value);
+                assert_eq!(raster.index_has_data(i), value.is_some());
+                assert_eq!(raster.index_is_nodata(i), value.is_none());
+                assert_eq!(raster.cell_is_nodata(Cell::from_row_col(0, i as i32)), value.is_none());
+                assert_eq!(T::is_nodata_cb(raster.as_slice()[i]), value.is_none());
+            }
+            assert_eq!(raster.nodata_count(), 1);
+            assert_eq!(raster.masked_data(), expected);
+            assert!(raster.iter_opt().eq(expected));
+            assert!(raster.iter_values().eq([valid]));
+        }
+        check::<i8>();
+        check::<u8>();
+        check::<i16>();
+        check::<u16>();
+        check::<i32>();
+        check::<u32>();
+        check::<i64>();
+        check::<u64>();
+        check::<f32>();
+        check::<f64>();
+    }
 
     #[test]
     fn indexing_checks_each_axis_before_flattening() {
