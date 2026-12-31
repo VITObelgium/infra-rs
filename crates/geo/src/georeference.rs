@@ -288,11 +288,25 @@ impl GeoReference {
     }
 
     pub fn cell_bounding_box(&self, cell: Cell) -> Rect<f64> {
-        let ll = self.cell_lower_left(cell);
+        let col = cell.col as f64;
+        let row = cell.row as f64;
+        self.envelope(col, row, col + 1., row + 1.)
+    }
 
+    fn envelope(&self, left: f64, top: f64, right: f64, bottom: f64) -> Rect<f64> {
+        let corners =
+            [(left, top), (right, top), (left, bottom), (right, bottom)].map(|(col, row)| self.coordinate_for_cell_fraction(col, row));
+        let xs = corners.map(|p| p.x());
+        let ys = corners.map(|p| p.y());
         Rect::from_nw_se(
-            Point::new(ll.x(), ll.y() - self.cell_size_y()),
-            Point::new(ll.x() + self.cell_size_x(), ll.y()),
+            Point::new(
+                xs.into_iter().fold(f64::INFINITY, f64::min),
+                ys.into_iter().fold(f64::NEG_INFINITY, f64::max),
+            ),
+            Point::new(
+                xs.into_iter().fold(f64::NEG_INFINITY, f64::max),
+                ys.into_iter().fold(f64::INFINITY, f64::min),
+            ),
         )
     }
 
@@ -320,36 +334,86 @@ impl GeoReference {
         self.coordinate_for_cell_fraction(0.0, self.rows().count() as f64)
     }
 
+    fn is_axis_aligned(&self) -> bool {
+        let c = self.geo_transform.coefficients();
+        c[2] == 0. && c[4] == 0.
+    }
+
+    fn require_axis_aligned(&self) -> Result<()> {
+        if !self.is_axis_aligned() {
+            return Err(Error::InvalidArgument("Operation requires an axis-aligned grid".into()));
+        }
+        Ok(())
+    }
+
     fn convert_x_to_col_fraction(&self, x: f64) -> f64 {
-        (x - self.bottom_left().x()) / self.cell_size_x()
+        (x - self.top_left().x()) / self.cell_size_x()
     }
 
     fn convert_y_to_row_fraction(&self, y: f64) -> f64 {
         (y - self.top_left().y()) / self.cell_size_y()
     }
 
-    pub fn x_to_col(&self, x: f64) -> i32 {
-        (self.convert_x_to_col_fraction(x)).floor() as i32
+    /// Converts a single coordinate on an axis-aligned grid.
+    ///
+    /// # Errors
+    /// Returns an error for rotated or skewed grids; use [`Self::point_to_cell`] instead.
+    pub fn x_to_col(&self, x: f64) -> Result<i32> {
+        self.require_axis_aligned()?;
+        Ok(self.convert_x_to_col_fraction(x).floor() as i32)
     }
 
-    pub fn x_to_nearest_col(&self, x: f64) -> i32 {
-        (self.convert_x_to_col_fraction(x)).round() as i32
+    /// Converts a single coordinate on an axis-aligned grid.
+    ///
+    /// # Errors
+    /// Returns an error for rotated or skewed grids; use [`Self::point_to_nearest_cell`] instead.
+    pub fn x_to_nearest_col(&self, x: f64) -> Result<i32> {
+        self.require_axis_aligned()?;
+        Ok(self.convert_x_to_col_fraction(x).round() as i32)
     }
 
-    pub fn y_to_row(&self, y: f64) -> i32 {
-        (self.convert_y_to_row_fraction(y)).floor() as i32
+    /// Converts a single coordinate on an axis-aligned grid.
+    ///
+    /// # Errors
+    /// Returns an error for rotated or skewed grids; use [`Self::point_to_cell`] instead.
+    pub fn y_to_row(&self, y: f64) -> Result<i32> {
+        self.require_axis_aligned()?;
+        Ok(self.convert_y_to_row_fraction(y).floor() as i32)
     }
 
-    pub fn y_to_nearest_row(&self, y: f64) -> i32 {
-        (self.convert_y_to_row_fraction(y)).round() as i32
+    /// Converts a single coordinate on an axis-aligned grid.
+    ///
+    /// # Errors
+    /// Returns an error for rotated or skewed grids; use [`Self::point_to_nearest_cell`] instead.
+    pub fn y_to_nearest_row(&self, y: f64) -> Result<i32> {
+        self.require_axis_aligned()?;
+        Ok(self.convert_y_to_row_fraction(y).round() as i32)
     }
 
+    fn pixel_coordinates(&self, p: Point) -> Option<Point> {
+        let pixel = if self.is_axis_aligned() {
+            // Subtract the origin before scaling to retain precision at pixel boundaries.
+            Point::new(self.convert_x_to_col_fraction(p.x()), self.convert_y_to_row_fraction(p.y()))
+        } else {
+            self.geo_transform.invert().ok()?.apply(p.x(), p.y())
+        };
+        (pixel.x().is_finite() && pixel.y().is_finite()).then_some(pixel)
+    }
+
+    /// Returns the containing cell, or [`Cell::invalid`] if the point cannot be mapped.
     pub fn point_to_cell(&self, p: Point<f64>) -> Cell {
-        Cell::from_row_col(self.y_to_row(p.y()), self.x_to_col(p.x()))
+        let Some(pixel) = self.pixel_coordinates(p) else {
+            return Cell::invalid();
+        };
+        Cell::from_row_col(pixel.y().floor() as i32, pixel.x().floor() as i32)
     }
 
+    /// Rounds pixel coordinates to the nearest grid indices, or returns [`Cell::invalid`] if unmappable.
     pub fn point_to_nearest_cell(&self, p: Point<f64>) -> Cell {
-        Cell::from_row_col(self.y_to_nearest_row(p.y()), self.x_to_nearest_col(p.x()))
+        let Some(pixel) = self.pixel_coordinates(p) else {
+            return Cell::invalid();
+        };
+        Cell::from_row_col(pixel.y().round() as i32, pixel.x().round() as i32)
     }
 
     pub fn is_point_on_map(&self, p: Point<f64>) -> bool {
@@ -365,11 +429,12 @@ impl GeoReference {
     }
 
     pub fn bounding_box(&self) -> Rect<f64> {
-        Rect::<f64>::from_nw_se(self.top_left(), self.bottom_right())
+        self.envelope(0., 0., self.columns().count() as f64, self.rows().count() as f64)
     }
 
     pub fn latlonbounds(&self) -> LatLonBounds {
-        LatLonBounds::hull(self.top_left().into(), self.bottom_right().into())
+        let bounds = self.bounding_box();
+        LatLonBounds::hull(bounds.top_left().into(), bounds.bottom_right().into())
     }
 
     pub fn geo_transform(&self) -> GeoTransform {
@@ -462,6 +527,9 @@ impl GeoReference {
     }
 
     pub fn intersects(&self, other: &GeoReference) -> Result<bool> {
+        self.require_axis_aligned()?;
+        other.require_axis_aligned()?;
+
         if self.projection != other.projection {
             return Err(Error::InvalidArgument(
                 "Cannot intersect metadata with different projections".to_string(),
@@ -484,6 +552,10 @@ impl GeoReference {
     }
 
     pub fn is_aligned_with(&self, other: &GeoReference) -> bool {
+        if !self.is_axis_aligned() || !other.is_axis_aligned() {
+            return false;
+        }
+
         let cell_size_x1 = self.cell_size_x();
         let cell_size_x2 = other.cell_size_x();
 
@@ -582,11 +654,16 @@ impl GeoReference {
         strategy: crate::tile::ZoomLevelStrategy,
         tile_size: u32,
     ) -> Result<GeoReference> {
+        self.require_axis_aligned()?;
+
         let zoom = Tile::zoom_level_for_pixel_size(self.cell_size_x(), strategy, tile_size);
         self.aligned_to_xyz_tiles_for_zoom_level(zoom, tile_size)
     }
 
     pub fn intersection(&self, other: &GeoReference) -> Result<GeoReference> {
+        self.require_axis_aligned()?;
+        other.require_axis_aligned()?;
+
         if self.projection() != other.projection() {
             return Err(Error::InvalidArgument(
                 "Cannot intersect georeferences with different projections".to_string(),
@@ -701,6 +778,61 @@ mod tests {
     use crate::CellSize;
 
     use super::*;
+
+    fn grid(coefficients: [f64; 6]) -> GeoReference {
+        GeoReference::new("", RasterSize::with_rows_cols(Rows(2), Columns(3)), coefficients.into(), None, None)
+    }
+
+    #[test]
+    fn affine_point_lookups_use_both_coordinates() {
+        for meta in [
+            grid([10., 0., -2., 20., 2., 0.]),
+            grid([10., 2., -1., 20., 1., -2.]),
+            grid([10., 2., 0., 20., 0., -3.]),
+        ] {
+            for row in 0..2 {
+                for col in 0..3 {
+                    let cell = Cell::from_row_col(row, col);
+                    assert_eq!(meta.point_to_cell(meta.cell_center(cell)), cell);
+                }
+            }
+            let p = meta.geo_transform().apply(1.75, 0.25);
+            assert_eq!(meta.point_to_nearest_cell(p), Cell::from_row_col(0, 2));
+            assert!(!meta.is_point_on_map(meta.geo_transform().apply(-0.25, 1.)));
+        }
+    }
+
+    #[test]
+    fn affine_bounds_include_off_diagonal_corners() {
+        let meta = grid([10., 2., -1., 20., 1., -2.]);
+        assert_eq!(meta.bounding_box(), Rect::from_nw_se(Point::new(8., 23.), Point::new(16., 16.)));
+        let bounds = meta.latlonbounds();
+        assert_eq!((bounds.west(), bounds.north(), bounds.east(), bounds.south()), (8., 23., 16., 16.));
+        assert_eq!(
+            meta.cell_bounding_box(Cell::from_row_col(1, 1)),
+            Rect::from_nw_se(Point::new(10., 20.), Point::new(13., 17.))
+        );
+    }
+
+    #[test]
+    fn skew_is_rejected_by_axis_aligned_operations() {
+        let meta = grid([10., 2., 1., 20., 0., -2.]);
+        assert!(meta.x_to_col(10.).is_err());
+        assert!(meta.y_to_row(20.).is_err());
+        assert!(meta.x_to_nearest_col(10.).is_err());
+        assert!(meta.y_to_nearest_row(20.).is_err());
+        assert!(!meta.is_aligned_with(&meta));
+        assert!(meta.intersection(&meta).is_err());
+        assert!(meta.intersects(&meta).is_err());
+    }
+
+    #[test]
+    fn singular_grid_has_no_mappable_points() {
+        let meta = grid([0., 1., 2., 0., 2., 4.]);
+        assert_eq!(meta.point_to_cell(meta.top_left()), Cell::invalid());
+        assert_eq!(meta.point_to_nearest_cell(meta.top_left()), Cell::invalid());
+        assert!(!meta.is_point_on_map(meta.top_left()));
+    }
 
     #[test]
     fn bounding_box_zero_origin() {
