@@ -57,25 +57,24 @@ impl Tile {
         }
     }
 
+    /// Pixel containing the coordinate, including north/west edges and excluding south/east.
     pub fn coordinate_pixel_offset(&self, coord: Coordinate, tile_size: u32) -> Option<(u32, u32)> {
-        let zoom_level_tiles = f64::powi(2.0, self.z);
-        let top_left = self.upper_left();
-
-        // Longitude is linear in Web Mercator
-        let degrees_per_pixel_lon = 360.0 / zoom_level_tiles / tile_size as f64;
-        let x_offset = (coord.longitude - top_left.longitude) / degrees_per_pixel_lon;
-
-        // For latitude, we need to work in the Web Mercator Y space
-        let bottom_right = self.lower_right();
-        let tile_height_degrees = top_left.latitude - bottom_right.latitude;
-        let degrees_per_pixel_lat = tile_height_degrees / tile_size as f64;
-        let y_offset = (top_left.latitude - coord.latitude) / degrees_per_pixel_lat;
-
-        if x_offset < -1e-6 || y_offset < -1e-6 || x_offset >= tile_size as f64 || y_offset >= tile_size as f64 {
+        let nw = self.upper_left();
+        let se = self.lower_right();
+        // Compare geographic edges before projecting: inverse projection can round a shared edge into either tile.
+        if tile_size == 0
+            || !(nw.longitude..se.longitude).contains(&coord.longitude)
+            || !(coord.latitude <= nw.latitude && coord.latitude > se.latitude)
+        {
             return None;
         }
-
-        Some((x_offset as u32, y_offset as u32))
+        let point = Self::xy(coord);
+        let scale = 2.0_f64.powi(self.z);
+        let offset = |v: f64, origin: i32| {
+            let px = (v * scale - f64::from(origin)) * f64::from(tile_size);
+            (px as u32).min(tile_size - 1)
+        };
+        Some((offset(point.x(), self.x), offset(point.y(), self.y)))
     }
 
     pub fn x(&self) -> i32 {
@@ -109,12 +108,9 @@ impl Tile {
 
     pub fn center(&self) -> Coordinate {
         let z2 = f64::powi(2.0, self.z);
-        let degrees_per_tile = 360.0 / z2;
-
-        let lon_degrees = self.x as f64 / z2 * 360.0 - 180.0;
-        let lat_rad = (PI * (1.0 - 2.0 * self.y as f64 / z2)).sinh().atan();
-
-        Coordinate::latlon(lat_rad.to_degrees() - degrees_per_tile / 2.0, lon_degrees + degrees_per_tile / 2.0)
+        let x = (f64::from(self.x) + 0.5) / z2;
+        let y = (f64::from(self.y) + 0.5) / z2;
+        Coordinate::latlon((PI * (1.0 - 2.0 * y)).sinh().atan().to_degrees(), x * 360.0 - 180.0)
     }
 
     pub fn web_mercator_bounds(&self) -> Rect<f64> {
@@ -325,6 +321,29 @@ mod tests {
         for child in tile.direct_children() {
             assert_eq!(child.parent(), Some(tile));
         }
+    }
+
+    #[test]
+    fn mercator_centers_and_pixel_rows() {
+        let world = Tile::default();
+        assert_eq!(world.center(), Coordinate::latlon(0.0, 0.0));
+        for (lat, row) in [(60.0, 74), (0.0, 128), (-60.0, 181)] {
+            assert_eq!(world.coordinate_pixel_offset(Coordinate::latlon(lat, 0.0), 256), Some((128, row)));
+        }
+        for child in world.direct_children() {
+            assert_relative_eq!(child.center().latitude.abs(), 66.51326044311186, epsilon = 1e-10);
+            assert_eq!(child.center().longitude.abs(), 90.0);
+        }
+    }
+
+    #[test]
+    fn shared_edges_belong_to_tile_to_south_and_east() {
+        let tile = Tile { x: 2, y: 1, z: 3 };
+        let edge = tile.upper_left();
+        assert_eq!(tile.coordinate_pixel_offset(edge, 256), Some((0, 0)));
+        assert_eq!(tile.adjacent_tile_left().coordinate_pixel_offset(edge, 256), None);
+        assert_eq!(tile.adjacent_tile_up().coordinate_pixel_offset(edge, 256), None);
+        assert_eq!(tile.coordinate_pixel_offset(edge, 0), None);
     }
 
     #[test]
