@@ -57,8 +57,7 @@ impl Coordinate {
         }
 
         let delta = max - min;
-        let wrapped = min + (value - min).rem_euclid(delta);
-        if value < min { wrapped + delta } else { wrapped }
+        min + (value - min).rem_euclid(delta)
     }
 
     pub fn distance(&self, other: &Coordinate) -> f64 {
@@ -127,5 +126,29 @@ impl RelativeEq for Coordinate {
     fn relative_eq(&self, other: &Self, epsilon: <f64 as AbsDiffEq>::Epsilon, max_relative: <f64 as AbsDiffEq>::Epsilon) -> bool {
         f64::relative_eq(&self.latitude, &other.latitude, epsilon, max_relative)
             && f64::relative_eq(&self.longitude, &other.longitude, epsilon, max_relative)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn longitude_wrap_is_periodic_and_idempotent() {
+        for (lon, expected) in [(-181.0, 179.0), (-540.0, -180.0), (540.0, -180.0), (181.0, -179.0)] {
+            for turns in -3..=3 {
+                let wrapped = Coordinate::latlon(42.0, lon + 360.0 * f64::from(turns)).wrapped();
+                assert_eq!(wrapped, Coordinate::latlon(42.0, expected));
+                assert_eq!(wrapped.wrapped(), wrapped);
+            }
+        }
+    }
+
+    #[test]
+    fn bounds_west_of_negative_180_do_not_always_cross_antimeridian() {
+        let west = Coordinate::latlon(0.0, -541.0);
+        let east = Coordinate::latlon(1.0, -539.0);
+        assert!(crate::LatLonBounds::hull(west, east).crosses_antimeridian());
+        assert!(!crate::LatLonBounds::hull(Coordinate::latlon(0.0, -539.0), Coordinate::latlon(1.0, -178.0)).crosses_antimeridian());
     }
 }
