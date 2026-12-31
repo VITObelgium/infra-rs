@@ -191,22 +191,22 @@ impl Tile {
         result
     }
 
+    /// Visit each tile depth-first through `target_zoom` inclusive, starting with this tile.
+    /// Returning false prunes only that tile's descendants. A target below this tile visits nothing.
     pub fn traverse<F>(&self, target_zoom: i32, mut cb: F)
     where
         F: FnMut(&Tile) -> bool,
     {
-        if self.z >= target_zoom {
-            return;
-        }
-
-        if !cb(self) {
-            return;
-        }
-
-        for child in self.direct_children().iter() {
-            if cb(child) {
-                child.traverse(target_zoom, &mut cb);
+        fn visit<F: FnMut(&Tile) -> bool>(tile: &Tile, target_zoom: i32, cb: &mut F) {
+            if cb(tile) && tile.z < target_zoom {
+                for child in tile.direct_children() {
+                    visit(&child, target_zoom, cb);
+                }
             }
+        }
+
+        if self.z <= target_zoom {
+            visit(self, target_zoom, &mut cb);
         }
     }
 
@@ -308,6 +308,31 @@ mod tests {
     use approx::assert_relative_eq;
 
     use super::*;
+
+    #[test]
+    fn traversal_visits_each_tile_once_and_prunes_only_descendants() {
+        let root = Tile::default();
+        let first = root.direct_children()[0];
+        for prune in [false, true] {
+            let mut seen = std::collections::HashSet::new();
+            root.traverse(2, |tile| {
+                assert!(seen.insert(*tile));
+                !prune || *tile != first
+            });
+            assert_eq!(seen.len(), if prune { 17 } else { 21 });
+            assert!(seen.contains(&first));
+            for child in first.direct_children() {
+                assert_eq!(seen.contains(&child), !prune);
+            }
+        }
+        let mut visited = Vec::new();
+        first.traverse(0, |_| panic!("below starting zoom"));
+        first.traverse(1, |tile| {
+            visited.push(*tile);
+            true
+        });
+        assert_eq!(visited, [first]);
+    }
 
     #[test]
     fn parent_returns_none_at_zoom_zero() {
