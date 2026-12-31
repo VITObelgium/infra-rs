@@ -175,63 +175,70 @@ pub fn last_error_message() -> String {
     raw_string_to_string(unsafe { gdal_sys::CPLGetLastErrorMsg() })
 }
 
-/// In memory file for GDAL
-/// Use this to create a file in memory that can be used by GDAL
-/// This is useful for creating temporary files that do not need to be persisted to disk
+/// An owned GDAL `/vsimem` file, unlinked on drop. A caller supplying a
+/// path must reserve it exclusively for the lifetime of the file.
 pub struct MemoryFile {
     path: std::path::PathBuf,
-    file_ptr: *mut gdal_sys::VSILFILE,
+    name: CString,
 }
 
 impl MemoryFile {
-    #[allow(dead_code)]
+    /// Copy the bytes into GDAL-owned storage.
     pub fn with_data(path: &Path, data: &[u8]) -> Result<Self> {
-        let path_str = CString::new(path.to_string_lossy().to_string())?;
-        let file_ptr = unsafe {
-            gdal_sys::VSIFileFromMemBuffer(
-                path_str.as_ptr(),
-                data.as_ptr() as *mut gdal_sys::GByte,
-                data.len() as gdal_sys::vsi_l_offset,
-                FALSE, /*do not take ownership*/
-            )
-        };
+        let mut file = Self::empty(path)?;
+        file.write(data)?;
+        Ok(file)
+    }
 
-        Ok(MemoryFile {
-            path: path.to_path_buf(),
-            file_ptr,
+    // Some GDAL output drivers require a path that does not exist yet.
+    pub(crate) fn for_output(path: &Path) -> Result<Self> {
+        let name = path
+            .to_str()
+            .filter(|s| s.starts_with("/vsimem/") && s.len() > "/vsimem/".len())
+            .ok_or_else(|| Error::InvalidPath(path.to_owned()))?;
+        let name = CString::new(name)?;
+        if VsiHandle::open(&name, c"rb").is_ok() {
+            return Err(Error::InvalidArgument(format!("Memory file already exists: {}", path.display())));
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            name,
         })
     }
 
     pub fn empty(path: &Path) -> Result<Self> {
-        let path_str = CString::new(path.to_string_lossy().to_string())?;
-        let mode = CString::new("w")?;
-        let file_ptr = check_pointer(unsafe { gdal_sys::VSIFOpenL(path_str.as_ptr(), mode.as_ptr()) }, "Open memory file")?;
-
-        Ok(MemoryFile {
-            path: path.to_path_buf(),
-            file_ptr,
-        })
+        let file = Self::for_output(path)?;
+        VsiHandle::open(&file.name, c"wb")?;
+        Ok(file)
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    pub fn as_slice(&self) -> Result<&[u8]> {
-        let mut len: gdal_sys::vsi_l_offset = 0;
-        let path_str = CString::new(self.path.to_string_lossy().to_string())?;
-        unsafe {
-            let data = check_pointer(
-                gdal_sys::VSIGetMemFileBuffer(path_str.as_ptr(), &mut len, FALSE /*do not take ownership*/),
-                "VSIGetMemFileBuffer",
-            )?;
-            Ok(std::slice::from_raw_parts(data as *const u8, len as usize))
+    /// Read a snapshot that remains valid after writes, replacement or unlink.
+    pub fn read(&self) -> Result<Vec<u8>> {
+        let reader = VsiHandle::open(&self.name, c"rb")?;
+        let mut data = Vec::new();
+        let mut chunk = [0_u8; 8192];
+        loop {
+            // SAFETY: the live read handle writes at most chunk.len() bytes.
+            let count = unsafe { gdal_sys::VSIFReadL(chunk.as_mut_ptr().cast(), 1, chunk.len(), reader.0) };
+            data.extend_from_slice(&chunk[..count]);
+            if count < chunk.len() {
+                if unsafe { gdal_sys::VSIFEofL(reader.0) } == 0 {
+                    return Err(Error::Runtime("Failed to read memory file".into()));
+                }
+                return Ok(data);
+            }
         }
     }
 
-    #[allow(dead_code)]
+    /// Append data to the file.
     pub fn write(&mut self, data: &[u8]) -> Result<()> {
-        let bytes_written = unsafe { gdal_sys::VSIFWriteL(data.as_ptr().cast::<std::ffi::c_void>(), 1, data.len(), self.file_ptr) };
+        let writer = VsiHandle::open(&self.name, c"ab")?;
+        // SAFETY: GDAL copies these bytes during the call, retaining no Rust pointer.
+        let bytes_written = unsafe { gdal_sys::VSIFWriteL(data.as_ptr().cast(), 1, data.len(), writer.0) };
         if bytes_written != data.len() {
             Err(Error::Runtime("Failed to write to memory file".to_string()))
         } else {
@@ -242,9 +249,27 @@ impl MemoryFile {
 
 impl Drop for MemoryFile {
     fn drop(&mut self) {
+        // SAFETY: name is a valid /vsimem path owned by this guard.
         unsafe {
-            gdal_sys::VSIFCloseL(self.file_ptr);
+            gdal_sys::VSIUnlink(self.name.as_ptr());
         }
+    }
+}
+
+struct VsiHandle(*mut gdal_sys::VSILFILE);
+
+impl VsiHandle {
+    fn open(name: &std::ffi::CStr, mode: &std::ffi::CStr) -> Result<Self> {
+        // SAFETY: both C strings live through the call.
+        let handle = unsafe { gdal_sys::VSIFOpenL(name.as_ptr(), mode.as_ptr()) };
+        Ok(Self(check_pointer(handle, "Open memory file")?))
+    }
+}
+
+impl Drop for VsiHandle {
+    fn drop(&mut self) {
+        // SAFETY: open returned a non-null handle exclusively owned by this guard.
+        unsafe { gdal_sys::VSIFCloseL(self.0) };
     }
 }
 
@@ -269,25 +294,31 @@ mod tests {
 
         let mut mem_file = MemoryFile::empty(path).unwrap();
         assert_eq!(mem_file.path(), path);
+        assert!(mem_file.read().unwrap().is_empty());
+        assert!(MemoryFile::empty(path).is_err());
 
         let test_data = b"test data";
         mem_file.write(test_data).unwrap();
 
-        assert!(!mem_file.as_slice().unwrap().is_empty());
+        assert_eq!(mem_file.read().unwrap(), test_data);
     }
 
     #[test]
     fn filled_memory_file() {
         let path = std::path::Path::new("/vsimem/test_filled");
 
-        let test_data = b"test data";
-        let mem_file = MemoryFile::with_data(path, test_data).unwrap();
+        let mut mem_file = MemoryFile::with_data(path, &vec![7; 8192]).unwrap();
         assert_eq!(mem_file.path(), path);
-        assert_eq!(mem_file.as_slice().unwrap(), test_data);
+        let snapshot = mem_file.read().unwrap();
+        mem_file.write(b"more").unwrap();
+        assert_eq!(mem_file.read().unwrap().len(), 8196);
+        drop(mem_file);
+        assert_eq!(snapshot, vec![7; 8192]);
+        assert!(gdal::vsi::unlink_mem_file(path).is_err());
+    }
 
-        // let test_data = b"test data";
-        // mem_file.write(test_data).unwrap();
-
-        // assert!(!mem_file.as_slice().unwrap().is_empty());
+    #[test]
+    fn rejects_disk_paths_before_opening() {
+        assert!(MemoryFile::empty(std::path::Path::new("test.geojson")).is_err());
     }
 }
