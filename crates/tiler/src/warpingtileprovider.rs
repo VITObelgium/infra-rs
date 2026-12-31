@@ -217,6 +217,61 @@ mod tests {
         path!(env!("CARGO_MANIFEST_DIR") / ".." / ".." / "tests" / "data" / "landusebyte_3857.tif")
     }
 
+    fn check_tile_formats<T: geo::ArrayNum + gdal::raster::GdalType>(value: T) -> Result<(), Error> {
+        let directory = tempfile::tempdir()?;
+        let driver = gdal::DriverManager::get_driver_by_name("GTiff")?;
+        let tile = Tile { x: 0, y: 0, z: 0 };
+        let half_world = tile.web_mercator_bounds().width() / 2.;
+        for (epsg, x, y) in [(3857, half_world, half_world), (4326, 180., 90.)] {
+            let path = directory.path().join(format!("source-{epsg}.tif"));
+            let size = Tile::TILE_SIZE as usize;
+            let mut source = driver.create_with_band_type::<T, _>(&path, size, size, 1)?;
+            source.set_spatial_ref(&gdal::spatial_ref::SpatialRef::from_epsg(epsg)?)?;
+            source.set_geo_transform(&[-x, 2. * x / size as f64, 0., y, 0., -2. * y / size as f64])?;
+            source.rasterband(1)?.fill(value.to_f64().unwrap(), None)?;
+            source.close()?;
+
+            let provider = WarpingTileProvider::new(&path, &TileProviderOptions::default())?;
+            let layer = &provider.layers()[0];
+            assert_eq!(layer.source_is_web_mercator, epsg == 3857);
+            let mut req = TileRequest {
+                tile,
+                dpi_ratio: 1,
+                tile_size: 2,
+                tile_format: TileFormat::RasterTile,
+            };
+            let encoded = provider.get_tile(layer.id, &req)?;
+            let decoded = DenseArray::<T>::from_raster_tile_bytes(&encoded.data)?;
+            assert_eq!(decoded.as_ref(), &[value; 4]);
+
+            req.tile_format = TileFormat::Png;
+            let png = provider.get_tile(layer.id, &req)?;
+            let pixels = image::load_from_memory_with_format(&png.data, image::ImageFormat::Png)
+                .unwrap()
+                .to_rgba8();
+            let color = inf::legend::Legend::default().color_for_value(value, Some(T::NODATA));
+            assert_eq!(
+                pixels,
+                image::RgbaImage::from_pixel(2, 2, image::Rgba([color.r, color.g, color.b, color.a]))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn translate_and_warp_encode_all_advertised_types() -> Result<(), Error> {
+        check_tile_formats(-7_i8)?;
+        check_tile_formats(7_u8)?;
+        check_tile_formats(-300_i16)?;
+        check_tile_formats(300_u16)?;
+        check_tile_formats(-70000_i32)?;
+        check_tile_formats(70000_u32)?;
+        check_tile_formats(-5000000000_i64)?;
+        check_tile_formats(5000000000_u64)?;
+        check_tile_formats(-1.5_f32)?;
+        check_tile_formats(42.25_f64)
+    }
+
     #[test]
     fn test_layer_metadata() -> Result<(), Error> {
         let provider = WarpingTileProvider::new(&test_raster(), &TileProviderOptions::default())?;

@@ -19,19 +19,6 @@ use geo::{CellSize, Columns, GeoReference, LatLonBounds, Rows, Tile, constants, 
 use inf::allocate::AlignedVecUnderConstruction;
 use num::Num;
 
-fn type_string<T: GdalType>() -> &'static str {
-    match <T as GdalType>::datatype() {
-        GdalDataType::UInt8 => "Byte",
-        GdalDataType::UInt16 => "UInt16",
-        GdalDataType::Int16 => "Int16",
-        GdalDataType::UInt32 => "UInt32",
-        GdalDataType::Int32 => "Int32",
-        GdalDataType::Float32 => "Float32",
-        GdalDataType::Float64 => "Float64",
-        _ => panic!("Invalid type provided"),
-    }
-}
-
 pub fn detect_raster_range(raster_path: &std::path::Path, band_nr: usize, bbox: LatLonBounds) -> Result<Range<f64>> {
     let options: Vec<String> = vec![
         "-b".to_string(),
@@ -90,10 +77,13 @@ pub fn read_raster_tile<T: ArrayNum + GdalType>(
     let scaled_size = (tile_size * dpi_ratio as u32) as i32;
     let src_ds = Dataset::open(raster_path)?;
     // Translate otherwise pads out-of-extent pixels with valid zero values.
-    let nodata = src_ds
-        .rasterband(band_nr)?
-        .no_data_value()
-        .map_or_else(|| T::NODATA.to_string(), |value| value.to_string());
+    let band = src_ds.rasterband(band_nr)?;
+    let nodata = match band.band_type() {
+        GdalDataType::UInt64 => band.no_data_value_u64().map(|value| value.to_string()),
+        GdalDataType::Int64 => band.no_data_value_i64().map(|value| value.to_string()),
+        _ => band.no_data_value().map(|value| value.to_string()),
+    }
+    .unwrap_or_else(|| T::NODATA.to_string());
 
     let options: Vec<String> = vec![
         "-b".to_string(),
@@ -101,7 +91,7 @@ pub fn read_raster_tile<T: ArrayNum + GdalType>(
         "-a_nodata".to_string(),
         nodata,
         "-ot".to_string(),
-        type_string::<T>().to_string(),
+        <T as GdalType>::datatype().name(),
         "-of".to_string(),
         "MEM".to_string(),
         "-outsize".to_string(),
@@ -118,11 +108,26 @@ pub fn read_raster_tile<T: ArrayNum + GdalType>(
     let meta = RasterMetadata::sized_for_type::<T>(RasterSize::square(scaled_size));
     let ds = raster::algo::gdal::translate(&src_ds, &output_path, &options)?;
 
-    let mut data = AlignedVecUnderConstruction::new(meta.raster_size.cell_count());
+    // The generic metadata reader uses f64, which rounds u64::MAX out of range.
+    // Translate has already padded the pixels, so normalize 64-bit nodata directly.
+    let mut band = ds.rasterband(1)?;
+    let integer_nodata = match band.band_type() {
+        GdalDataType::UInt64 => band.no_data_value_u64().and_then(num::cast::<_, T>),
+        GdalDataType::Int64 => band.no_data_value_i64().and_then(num::cast::<_, T>),
+        _ => None,
+    };
+    if integer_nodata.is_some() {
+        band.set_no_data_value(None)?;
+    }
+    let mut data = AlignedVecUnderConstruction::<T>::new(meta.raster_size.cell_count());
     let meta = formats::gdal::GdalRasterIO::from_dataset(ds).read_raster_band_as(1, data.as_uninit_slice_mut())?;
-    Ok(DenseArray::new_init_nodata(RasterMetadata::with_geo_reference(meta), unsafe {
-        data.assume_init()
-    })?)
+    let mut data = unsafe { data.assume_init() };
+    if let Some(nodata) = integer_nodata.filter(|&value| value != T::NODATA) {
+        for pixel in &mut data {
+            pixel.init_nodata(nodata);
+        }
+    }
+    Ok(DenseArray::new_init_nodata(RasterMetadata::with_geo_reference(meta), data)?)
 }
 
 pub fn read_raster_tile_warped<T: ArrayNum + GdalType>(
@@ -267,7 +272,7 @@ pub fn read_tile_data<T: ArrayNum + Num + GdalType>(
         dpi_ratio,
         if meta.source_is_web_mercator { "Translate" } else { "Warp" },
         start.elapsed().as_millis(),
-        type_string::<T>(),
+        <T as GdalType>::datatype().name(),
         std::thread::current().id(),
     );
 
@@ -450,6 +455,27 @@ fn update_band_statistics(band: &gdal::raster::RasterBand<'_>, metadata: &mut La
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translate_distinguishes_uint64_nodata_from_adjacent_values() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("uint64.tif");
+        let tile = Tile { x: 0, y: 0, z: 0 };
+        let half_world = tile.web_mercator_bounds().width() / 2.;
+        let driver = gdal::DriverManager::get_driver_by_name("GTiff")?;
+        let mut source = driver.create_with_band_type::<u64, _>(&path, 2, 2, 1)?;
+        source.set_spatial_ref(&gdal::spatial_ref::SpatialRef::from_epsg(3857)?)?;
+        source.set_geo_transform(&[-half_world, half_world, 0., half_world, 0., -half_world])?;
+        let nodata = u64::MAX - 1;
+        let mut pixels = gdal::raster::Buffer::new((2, 2), vec![nodata, nodata - 1, 0, 1]);
+        source.rasterband(1)?.set_no_data_value_u64(Some(nodata))?;
+        source.rasterband(1)?.write((0, 0), (2, 2), &mut pixels)?;
+        source.close()?;
+
+        let result = read_raster_tile::<u64>(&path, 1, tile, 1, 2)?;
+        assert_eq!(result.as_ref(), &[u64::MAX, nodata - 1, 0, 1]);
+        Ok(())
+    }
 
     #[test]
     fn warped_tile_returns_pixels_and_skips_tiles_outside_source() -> Result<()> {
