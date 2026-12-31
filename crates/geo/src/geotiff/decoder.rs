@@ -248,8 +248,31 @@ fn read_data_layout<R: Read + Seek>(decoder: &mut Decoder<R>, raster_size: Raste
     }
 }
 
-fn parse_cog_header<R: Read + Seek>(decoder: &mut Decoder<R>) -> Result<GeoTiffMetadata> {
-    let raster_size = read_raster_size(decoder)?;
+#[derive(Debug, PartialEq, Eq)]
+struct ImageEncoding {
+    data_type: ArrayDataType,
+    band_count: u32,
+    compression: Option<Compression>,
+    predictor: Option<Predictor>,
+    data_layout: ChunkDataLayout,
+    planar_configuration: u16,
+    photometric: u16,
+}
+
+fn read_image_encoding<R: Read + Seek>(decoder: &mut Decoder<R>, raster_size: RasterSize, level: usize) -> Result<ImageEncoding> {
+    // Only the reduced-resolution bit may be set. A page or mask can itself be reduced.
+    let reduced = u32::from(level != 0);
+    let subfile = decoder.find_tag_unsigned::<u32>(Tag::NewSubfileType)?;
+    let legacy = decoder.find_tag_unsigned::<u32>(Tag::SubfileType)?;
+    let photometric = decoder.find_tag_unsigned::<u16>(Tag::PhotometricInterpretation)?.unwrap_or(1);
+    if subfile.unwrap_or_else(|| u32::from(legacy == Some(2))) != reduced
+        || legacy.is_some_and(|kind| kind != reduced + 1)
+        || photometric == 4
+    {
+        return Err(Error::InvalidArgument(format!(
+            "IFD {level} is not a supported base image or reduced-resolution overview"
+        )));
+    }
     let data_type = read_data_type(decoder)?;
     let band_count = u32::from(decoder.find_tag_unsigned::<u16>(Tag::SamplesPerPixel)?.unwrap_or(1));
     if band_count == 0 {
@@ -263,6 +286,41 @@ fn parse_cog_header<R: Read + Seek>(decoder: &mut Decoder<R>) -> Result<GeoTiffM
         code => return Err(Error::InvalidArgument(format!("Unsupported TIFF predictor ({code})"))),
     };
     let data_layout = read_data_layout(decoder, raster_size)?;
+    let planar_configuration = decoder.find_tag_unsigned::<u16>(Tag::PlanarConfiguration)?.unwrap_or(1);
+    // GDAL may switch between separate and contiguous storage for single-band overviews.
+    // With only one sample per pixel their byte layout is identical.
+    let planar_configuration = match planar_configuration {
+        1 | 2 if band_count == 1 => 1,
+        1 | 2 => planar_configuration,
+        _ => {
+            return Err(Error::InvalidArgument(format!(
+                "Invalid TIFF planar configuration {planar_configuration}"
+            )));
+        }
+    };
+    Ok(ImageEncoding {
+        data_type,
+        band_count,
+        compression,
+        predictor,
+        data_layout,
+        planar_configuration,
+        photometric,
+    })
+}
+
+fn parse_cog_header<R: Read + Seek>(decoder: &mut Decoder<R>) -> Result<GeoTiffMetadata> {
+    let raster_size = read_raster_size(decoder)?;
+    let encoding = read_image_encoding(decoder, raster_size, 0)?;
+    let ImageEncoding {
+        data_type,
+        band_count,
+        compression,
+        predictor,
+        data_layout,
+        planar_configuration,
+        ..
+    } = encoding;
     let transform = read_geo_transform(decoder)?;
     let nodata = optional_ascii(decoder, Tag::GdalNodata)?
         .as_deref()
@@ -275,7 +333,6 @@ fn parse_cog_header<R: Read + Seek>(decoder: &mut Decoder<R>) -> Result<GeoTiffM
         .map(|xml| gdalmetadata::parse_gdal_metadata(&xml, band_count))
         .transpose()?
         .unwrap_or_default();
-    let planar_configuration = decoder.find_tag_unsigned::<u16>(Tag::PlanarConfiguration)?.unwrap_or(1);
     let interleave = gdal_metadata.interleave.unwrap_or(if planar_configuration == 1 && band_count > 1 {
         Interleave::Pixel
     } else {
@@ -284,8 +341,8 @@ fn parse_cog_header<R: Read + Seek>(decoder: &mut Decoder<R>) -> Result<GeoTiffM
     let raster_scale = gdal_metadata.band_metadata.first().and_then(|band| band.scale);
 
     let mut overviews = Vec::new();
+    let mut level_size = raster_size;
     loop {
-        let raster_size = read_raster_size(decoder)?;
         let (offsets, byte_counts) = if decoder.get_chunk_type() == tiff::decoder::ChunkType::Tile {
             (
                 decoder.get_tag_u64_vec(Tag::TileOffsets)?,
@@ -316,13 +373,28 @@ fn parse_cog_header<R: Read + Seek>(decoder: &mut Decoder<R>) -> Result<GeoTiffM
             })
             .collect::<Result<Vec<_>>>()?;
         overviews.push(TiffOverview {
-            raster_size,
+            raster_size: level_size,
             chunk_locations,
         });
         if !decoder.more_images() {
             break;
         }
         decoder.next_image()?;
+        let level = overviews.len();
+        let previous = level_size;
+        level_size = read_raster_size(decoder)?;
+        if level_size == previous || level_size.rows.count() > previous.rows.count() || level_size.cols.count() > previous.cols.count() {
+            return Err(Error::InvalidArgument(format!(
+                "IFD {level} is not smaller than the preceding image"
+            )));
+        }
+        // Metadata carries just one decoding configuration for the whole pyramid.
+        let current = read_image_encoding(decoder, level_size, level)?;
+        if current != encoding {
+            return Err(Error::InvalidArgument(format!(
+                "IFD {level} has incompatible overview encoding: {current:?} vs {encoding:?}"
+            )));
+        }
     }
 
     let mut metadata = GeoTiffMetadata {
@@ -505,6 +577,78 @@ mod tests {
     }
 
     #[test]
+    fn rejects_mask_pyramid() -> Result<()> {
+        let bytes = test_tiff(4, |level, directory| {
+            if level % 2 == 1 {
+                directory.write_tag(Tag::NewSubfileType, if level == 1 { 4_u32 } else { 5 })?;
+                directory.write_tag(Tag::PhotometricInterpretation, 4_u16)?;
+                directory.write_tag(Tag::BitsPerSample, 1_u16)?;
+            }
+            Ok(())
+        })?;
+        assert!(matches!(parse_geotiff_metadata(Cursor::new(bytes)), Err(Error::InvalidArgument(message)) if message.contains("IFD 1")));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_smaller_pages_and_reduced_masks() -> Result<()> {
+        for kind in [0_u32, 2, 3, 5] {
+            let bytes = test_tiff(2, |level, directory| {
+                if level == 1 {
+                    directory.write_tag(Tag::NewSubfileType, kind)?;
+                }
+                Ok(())
+            })?;
+            assert!(parse_geotiff_metadata(Cursor::new(bytes)).is_err(), "NewSubfileType {kind}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn single_band_overviews_can_switch_planar_configuration() -> Result<()> {
+        let bytes = test_tiff(2, |level, directory| {
+            directory.write_tag(Tag::PlanarConfiguration, if level == 0 { 2_u16 } else { 1 })?;
+            Ok(())
+        })?;
+        assert_eq!(parse_geotiff_metadata(Cursor::new(bytes))?.overviews.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_incompatible_overview_encoding() -> Result<()> {
+        for (tag, value) in [
+            (Tag::Predictor, 2_u16),
+            (Tag::Compression, 5),
+            (Tag::BitsPerSample, 16),
+            (Tag::SampleFormat, 2),
+            (Tag::PlanarConfiguration, 3),
+            (Tag::SamplesPerPixel, 2),
+        ] {
+            let bytes = test_tiff(3, |level, directory| {
+                if level == 2 {
+                    directory.write_tag(tag, value)?;
+                }
+                Ok(())
+            })?;
+            assert!(parse_geotiff_metadata(Cursor::new(bytes)).is_err(), "{tag:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_non_decreasing_overview_dimensions() -> Result<()> {
+        let bytes = test_tiff(3, |level, directory| {
+            if level == 2 {
+                directory.write_tag(Tag::ImageWidth, 8_u32)?;
+                directory.write_tag(Tag::ImageLength, 4_u32)?;
+            }
+            Ok(())
+        })?;
+        assert!(parse_geotiff_metadata(Cursor::new(bytes)).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn derives_high_level_metadata_from_main_image_only() -> Result<()> {
         let xml = "<GDALMetadata><Item name=\"DESCRIPTION\" sample=\"0\">é € 🙂</Item><Item name=\"SCALE\" sample=\"0\" role=\"scale\">2.5</Item><Item name=\"OFFSET\" sample=\"0\" role=\"offset\">10</Item><Item name=\"STATISTICS_MINIMUM\">1</Item><Item name=\"data_bounds\">[-10,-5,10,5]</Item></GDALMetadata>";
         let bytes = test_tiff(2, |level, directory| {
@@ -515,10 +659,6 @@ mod tests {
                 directory.write_tag(Tag::GeoKeyDirectoryTag, [1_u16, 1, 0, 2, 1024, 0, 1, 1, 3072, 0, 1, 3857])?;
                 directory.write_tag(Tag::GdalNodata, "255")?;
             } else {
-                directory.write_tag(Tag::BitsPerSample, 16_u16)?;
-                directory.write_tag(Tag::SampleFormat, 2_u16)?;
-                directory.write_tag(Tag::Compression, 5_u16)?;
-                directory.write_tag(Tag::Predictor, 2_u16)?;
                 directory.write_tag(
                     Tag::Unknown(42112),
                     "<GDALMetadata><Item name=\"SCALE\" sample=\"0\" role=\"scale\">99</Item></GDALMetadata>",
@@ -660,9 +800,9 @@ mod tests {
     #[test]
     fn derives_compression_from_lerc_parameters() -> Result<()> {
         for (additional, expected) in [(0, Compression::Lerc), (1, Compression::LercDeflate), (2, Compression::LercZstd)] {
-            let bytes = test_tiff(2, |level, directory| {
+            let bytes = test_tiff(2, |_, directory| {
                 directory.write_tag(Tag::Compression, 34887_u16)?;
-                directory.write_tag(Tag::Unknown(50674), if level == 0 { [4_u32, additional] } else { [3, 0] })?;
+                directory.write_tag(Tag::Unknown(50674), [4_u32, additional])?;
                 Ok(())
             })?;
             assert_eq!(parse_geotiff_metadata(Cursor::new(bytes))?.compression, Some(expected));
@@ -695,6 +835,7 @@ mod tests {
     #[test]
     fn accepts_model_transformation_without_pixel_scale_or_tiepoints() -> Result<()> {
         let bytes = test_tiff(2, |_, directory| {
+            directory.write_tag(Tag::NewSubfileType, 0_u32)?;
             directory.write_tag(
                 Tag::ModelTransformationTag,
                 [
