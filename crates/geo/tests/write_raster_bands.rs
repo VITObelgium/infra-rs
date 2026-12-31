@@ -92,6 +92,69 @@ fn single_band_writer_rejects_negative_nodata_for_unsigned_types() {
     check(&[0_u64; 4]);
 }
 
+#[cfg(feature = "gdal")]
+mod storage_conversion {
+    use super::*;
+    use geo::raster::io::write_raster_band_as;
+
+    #[test]
+    fn byte_output_reserves_only_declared_nodata() {
+        let dir = tempfile::tempdir().unwrap();
+        for nodata in [Some(0.0), None] {
+            let path = dir.path().join(format!("byte-{nodata:?}.tif"));
+            let meta = georeference(1, 3).with_nodata(nodata);
+            write_raster_band_as::<u8, _>(&path, &meta, &[0_u16, 255, 7], WriteRasterOptions::Default).unwrap();
+            let ds = gdal::Dataset::open(path).unwrap();
+            let band = ds.rasterband(1).unwrap();
+            assert_eq!(band.band_type(), gdal::raster::GdalDataType::UInt8);
+            assert_eq!(band.read_band_as::<u8>().unwrap().data(), &[0, 255, 7]);
+            assert_eq!(band.no_data_value(), nodata);
+        }
+    }
+
+    #[test]
+    fn converted_marker_matches_raw_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("marker.tif");
+        let meta = georeference(1, 2).with_nodata(Some(1.75));
+        write_raster_band_as::<u8, _>(&path, &meta, &[1.75, 255.0], WriteRasterOptions::Default).unwrap();
+        let ds = gdal::Dataset::open(path).unwrap();
+        let band = ds.rasterband(1).unwrap();
+        assert_eq!(band.read_band_as::<u8>().unwrap().data(), &[1, 255]);
+        assert_eq!(band.no_data_value(), Some(1.0));
+    }
+
+    #[test]
+    fn float_conversion_preserves_nan_nodata_but_rejects_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("float.tif");
+        let meta = georeference(1, 2).with_nodata(Some(f64::NAN));
+        let result = write_raster_band_as::<f32, _>(&path, &meta, &[f64::NAN, f64::MAX], WriteRasterOptions::Default);
+        assert!(matches!(result, Err(Error::InvalidArgument(_))));
+        assert!(!path.exists());
+
+        write_raster_band_as::<f32, _>(&path, &meta, &[f64::NAN, 1.0], WriteRasterOptions::Default).unwrap();
+        let ds = gdal::Dataset::open(path).unwrap();
+        let band = ds.rasterband(1).unwrap();
+        let samples = band.read_band_as::<f32>().unwrap();
+        assert!(samples.data()[0].is_nan());
+        assert_eq!(samples.data()[1], 1.0);
+        assert!(band.no_data_value().unwrap().is_nan());
+    }
+
+    #[test]
+    fn conversion_errors_precede_file_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invalid.tif");
+        for (nodata, value) in [(Some(0.0), 300.0), (None, 300.0), (Some(0.0), 0.5), (Some(-9999.0), 7.0)] {
+            let meta = georeference(1, 2).with_nodata(nodata);
+            let result = write_raster_band_as::<u8, _>(&path, &meta, &[255.0, value], WriteRasterOptions::Default);
+            assert!(matches!(result, Err(Error::InvalidArgument(_))), "{result:?}");
+            assert!(!path.exists());
+        }
+    }
+}
+
 #[cfg(not(any(feature = "gdal", feature = "terrio")))]
 #[test]
 fn multiband_writing_requires_a_backend() {

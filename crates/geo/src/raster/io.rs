@@ -29,6 +29,10 @@ pub fn read_raster_band<T: ArrayNum>(path: impl AsRef<Path>, band_nr: usize) -> 
     RasterIO::open_read_only(path)?.read_raster_band(band_nr)
 }
 
+/// Write raw samples using `TStore`. Only the declared nodata marker denotes missing data.
+/// When changing types, normal numeric rounding or truncation applies to samples and marker.
+/// Overflow, an unrepresentable marker, or valid data converting to the stored marker
+/// fails before opening the output. Without a marker, no value is reserved.
 pub fn write_raster_band_as<TStore: ArrayNum, T: ArrayNum>(
     path: impl AsRef<Path>,
     georef: &GeoReference,
@@ -36,11 +40,47 @@ pub fn write_raster_band_as<TStore: ArrayNum, T: ArrayNum>(
     options: WriteRasterOptions,
 ) -> Result<()> {
     if T::TYPE == TStore::TYPE {
-        write_raster_band(path, georef, data, options)
-    } else {
-        let converted: Vec<TStore> = data.iter().map(|&v| NumCast::from(v).unwrap_or(TStore::NODATA)).collect();
-        write_raster_band(path, georef, &converted, options)
+        return write_raster_band(path, georef, data, options);
     }
+
+    let markers = georef
+        .nodata()
+        .map(|raw| {
+            let source = storage_cast::<_, T>(raw)?;
+            if !T::has_nan() && raw.fract() != 0.0 {
+                return Err(Error::InvalidArgument(format!("Fractional nodata {raw} for integer samples")));
+            }
+            let stored = storage_cast::<_, TStore>(source)?;
+            Ok((source, stored))
+        })
+        .transpose()?;
+
+    let mut converted = Vec::with_capacity(data.len());
+    for (index, &value) in data.iter().enumerate() {
+        let sample = storage_cast::<_, TStore>(value)?;
+        if let Some((source, stored)) = markers
+            && same_sample(sample, stored)
+            && !same_sample(value, source)
+        {
+            return Err(Error::InvalidArgument(format!(
+                "Sample {index} ({value:?}) converts to nodata {stored:?}"
+            )));
+        }
+        converted.push(sample);
+    }
+    let output = georef.copy_with_nodata(markers.map(|(_, stored)| stored));
+    write_raster_band(path, &output, &converted, options)
+}
+
+fn same_sample<T: ArrayNum>(a: T, b: T) -> bool {
+    a == b || (a.is_nan() && b.is_nan())
+}
+
+fn storage_cast<T: ArrayNum, U: ArrayNum>(value: T) -> Result<U> {
+    // NumCast can return Some(infinity) for finite f64 values outside the f32 range.
+    <U as NumCast>::from(value)
+        .filter(|v| !v.to_f64().is_some_and(f64::is_infinite) || value.to_f64().is_some_and(f64::is_infinite))
+        .ok_or_else(|| Error::InvalidArgument(format!("Cannot store {value:?} as {:?}", U::TYPE)))
 }
 
 pub fn write_raster_band<T: ArrayNum>(
