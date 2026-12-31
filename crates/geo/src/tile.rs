@@ -212,13 +212,8 @@ impl Tile {
 
     /// Calculates the pixel size in meters for a given zoom level and tile size.
     pub fn pixel_size_at_zoom_level(zoom_level: i32, tile_size: u32) -> f64 {
-        let zoom_level_offset = tile_size / Tile::TILE_SIZE - 1;
-        let zoom_level = zoom_level + zoom_level_offset as i32;
-
-        let tiles_per_row = f64::powi(2.0, zoom_level);
-        let meters_per_tile = EARTH_CIRCUMFERENCE_M / tiles_per_row;
-
-        meters_per_tile / Tile::TILE_SIZE as f64
+        assert!(tile_size > 0, "tile size must be positive");
+        EARTH_CIRCUMFERENCE_M / f64::from(tile_size) / 2.0_f64.powi(zoom_level)
     }
 
     /// Calculates the zoom level for a given pixel size
@@ -229,9 +224,12 @@ impl Tile {
     /// - `Closest`: Chooses the closest integer zoom level (round) to the computed value.
     /// - `Manual(i32)`: Uses a manually specified zoom level ignoring any calculations.
     pub fn zoom_level_for_pixel_size(pixel_size: f64, strategy: ZoomLevelStrategy, tile_size: u32) -> i32 {
-        const INITIAL_RESOLUTION: f64 = EARTH_CIRCUMFERENCE_M / Tile::TILE_SIZE as f64; // meters/pixel at zoom 0
-        let zoom_level_offset = tile_size / Tile::TILE_SIZE - 1;
-        let zoom = (INITIAL_RESOLUTION / pixel_size).log2() - zoom_level_offset as f64;
+        if let ZoomLevelStrategy::Manual(z) = strategy {
+            return z;
+        }
+        assert!(pixel_size.is_finite() && pixel_size > 0.0, "pixel size must be positive and finite");
+        let initial = Self::pixel_size_at_zoom_level(0, tile_size);
+        let zoom = (initial / pixel_size).log2();
 
         match strategy {
             ZoomLevelStrategy::PreferHigher => zoom.ceil() as i32,
@@ -369,6 +367,34 @@ mod tests {
         assert_relative_eq!(Tile::pixel_size_at_zoom_level(18, Tile::TILE_SIZE), 0.5972, epsilon = EPS);
         assert_relative_eq!(Tile::pixel_size_at_zoom_level(19, Tile::TILE_SIZE), 0.298, epsilon = EPS);
         assert_relative_eq!(Tile::pixel_size_at_zoom_level(20, Tile::TILE_SIZE), 0.149, epsilon = EPS);
+    }
+
+    #[test]
+    fn resolution_tracks_actual_tile_width() {
+        for side in [128, 256, 384, 512, 1024] {
+            let expected = 40_075_016.685_578_49 / 8.0 / f64::from(side);
+            assert_relative_eq!(Tile::pixel_size_at_zoom_level(3, side), expected, epsilon = 1e-8);
+            for strategy in [
+                ZoomLevelStrategy::PreferHigher,
+                ZoomLevelStrategy::PreferLower,
+                ZoomLevelStrategy::Closest,
+            ] {
+                assert_eq!(Tile::zoom_level_for_pixel_size(expected, strategy, side), 3);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "tile size must be positive")]
+    fn resolution_rejects_empty_tiles() {
+        Tile::pixel_size_at_zoom_level(0, 0);
+    }
+
+    #[test]
+    fn zoom_rejects_invalid_resolutions() {
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(std::panic::catch_unwind(|| Tile::zoom_level_for_pixel_size(invalid, ZoomLevelStrategy::Closest, 256)).is_err());
+        }
     }
 
     #[test]
