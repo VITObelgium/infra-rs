@@ -12,7 +12,15 @@ where
         .ok_or_else(|| Error::InvalidArgument(format!("Failed to convert raster value to f64: '{value:?}'")))
 }
 
-pub(crate) fn array_quantiles<T>(data: &[T], quantile_vals: &[f64]) -> Result<Option<Vec<f64>>>
+pub(super) fn validate_quantiles(quantile_vals: &[f64]) -> Result<()> {
+    if quantile_vals.iter().any(|&q| !(0.0..=1.0).contains(&q)) {
+        return Err(Error::InvalidArgument("Quantile values must be between 0 and 1".to_string()));
+    }
+
+    Ok(())
+}
+
+pub(super) fn array_quantiles<T>(data: &[T], quantile_vals: &[f64]) -> Result<Option<Vec<f64>>>
 where
     T: ArrayNum,
 {
@@ -47,9 +55,7 @@ pub fn quantiles<RasterType>(ras: &RasterType, quantile_vals: &[f64]) -> Result<
 where
     RasterType: Array,
 {
-    if quantile_vals.iter().any(|&q| !(0.0..=1.0).contains(&q)) {
-        return Err(Error::InvalidArgument("Quantile values must be between 0 and 1".to_string()));
-    }
+    validate_quantiles(quantile_vals)?;
 
     let mut data: Vec<RasterType::Pixel> = ras.iter_values().collect();
 
@@ -75,9 +81,7 @@ where
     RasterType: Array,
     RasterType::Pixel: ArrayNum,
 {
-    if quantile_vals.iter().any(|&q| !(0.0..=1.0).contains(&q)) {
-        return Err(Error::InvalidArgument("Quantile values must be between 0 and 1".to_string()));
-    }
+    validate_quantiles(quantile_vals)?;
 
     let mut data: Vec<RasterType::Pixel> = ras.iter_values().collect();
     if data.is_empty() {

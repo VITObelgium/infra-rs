@@ -19,6 +19,7 @@ pub struct RasterStats<T: ArrayNum> {
 /// Use this if multiple statistics are needed, as it avoids multiple iterations over the data.
 /// Returns `None` if the raster is empty or contains only nodata values.
 pub fn statistics<T: ArrayNum, Meta: ArrayMetadata>(raster: &DenseArray<T, Meta>, quantile_vals: &[f64]) -> Result<Option<RasterStats<T>>> {
+    quantile::validate_quantiles(quantile_vals)?;
     let mut min = T::max_value();
     let mut max = T::min_value();
     let mut sum = 0.0;
@@ -98,6 +99,29 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn quantile_entry_points_validate_before_reading_data() -> Result<()> {
+        let values = DenseRaster::<i32>::new(
+            GeoReference::sized_for_type::<i32>(RasterSize::square(2)),
+            allocate::aligned_vec_from_slice(&[-2, -1, 1, 2]),
+        )?;
+        let empty = DenseRaster::<i32>::empty();
+        for raster in [&values, &empty] {
+            for q in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, 1.01] {
+                assert!(statistics(raster, &[0.0, q]).is_err());
+                assert!(algo::quantiles(raster, &[0.0, q]).is_err());
+                assert!(algo::quantiles_neg_pos(raster, &[0.0, q]).is_err());
+            }
+        }
+        let endpoints = &[0.0, 1.0];
+        assert_eq!(statistics(&values, endpoints)?.unwrap().quantiles, Some(vec![-2., 2.]));
+        assert_eq!(algo::quantiles(&values, endpoints)?, Some(vec![-2., 2.]));
+        let split = algo::quantiles_neg_pos(&values, endpoints)?;
+        assert_eq!(split.negatives, Some(vec![-2., -1.]));
+        assert_eq!(split.positives, Some(vec![1., 2.]));
+        Ok(())
+    }
 
     #[test]
     fn test_statistics_all_nodata() -> Result<()> {
