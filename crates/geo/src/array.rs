@@ -72,7 +72,10 @@ impl std::ops::Mul<Columns> for Rows {
     type Output = usize;
 
     fn mul(self, rhs: Columns) -> Self::Output {
-        self.0 as usize * rhs.0 as usize
+        assert!(self.0 >= 0 && rhs.0 >= 0, "Raster dimensions must be nonnegative");
+        (self.0 as usize)
+            .checked_mul(rhs.0 as usize)
+            .expect("Raster cell count exceeds usize")
     }
 }
 
@@ -80,7 +83,7 @@ impl std::ops::Mul<Rows> for Columns {
     type Output = usize;
 
     fn mul(self, rhs: Rows) -> Self::Output {
-        self.0 as usize * rhs.0 as usize
+        rhs * self
     }
 }
 

@@ -136,12 +136,37 @@ impl Iterator for CellIterator {
     type Item = Cell;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.current.row >= self.rows.count() {
+        if self.cols.count() <= 0 || self.current.row >= self.rows.count() {
             return None;
         }
 
         let current = self.current;
         self.current.increment(self.cols.count());
         Some(current)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iterator_count_matches_cell_count() {
+        for (rows, cols) in [(0, 0), (0, 3), (3, 0), (1, 4), (3, 2)] {
+            let size = RasterSize::with_rows_cols(Rows(rows), Columns(cols));
+            assert_eq!(CellIterator::for_raster_with_size(size).count(), size.cell_count());
+            assert_eq!(CellIterator::for_rows_cols(size.rows, size.cols).count(), size.cell_count());
+            for row in 0..rows {
+                assert_eq!(CellIterator::for_single_row_from_raster_with_size(size, row).count(), cols as usize);
+            }
+        }
+    }
+
+    #[test]
+    fn negative_dimensions_are_rejected_even_with_a_zero_axis() {
+        for (rows, cols) in [(-1, 0), (0, -1), (-1, -1)] {
+            assert!(std::panic::catch_unwind(|| Rows(rows) * Columns(cols)).is_err());
+            assert!(std::panic::catch_unwind(|| Columns(cols) * Rows(rows)).is_err());
+        }
     }
 }
