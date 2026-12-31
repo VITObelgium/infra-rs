@@ -182,15 +182,48 @@ fn handle_cell_with_obstacles_diag(
     }
 }
 
+struct GridSteps {
+    horizontal: f32,
+    vertical: f32,
+    down_right: f32,
+    down_left: f32,
+}
+
+impl GridSteps {
+    fn new(meta: &GeoReference) -> Self {
+        let grid = meta.geo_transform();
+        Self {
+            horizontal: grid.offset_length(1.0, 0.0) as f32,
+            vertical: grid.offset_length(0.0, 1.0) as f32,
+            down_right: grid.offset_length(1.0, 1.0) as f32,
+            down_left: grid.offset_length(-1.0, 1.0) as f32,
+        }
+    }
+
+    fn axial(&self, from: Cell, to: Cell) -> f32 {
+        if from.row == to.row { self.horizontal } else { self.vertical }
+    }
+
+    fn diagonal(&self, from: Cell, to: Cell) -> f32 {
+        if (from.row < to.row) == (from.col < to.col) {
+            self.down_right
+        } else {
+            self.down_left
+        }
+    }
+}
+
+/// Like [`distance`], capped at `unreachable` horizontal cell widths for compatibility.
 pub fn distances_up_to<RasterType>(target: &RasterType, unreachable: f32) -> RasterType::WithPixelType<f32>
 where
     RasterType: Array<Pixel = u8, Metadata = GeoReference>,
     RasterType::WithPixelType<f32>: ArrayCopy<f32, RasterType>,
 {
+    let steps = GridSteps::new(target.metadata());
     let rows = target.rows();
     let cols = target.columns();
 
-    let mut distance_to_target = RasterType::WithPixelType::<f32>::new_with_dimensions_of(target, unreachable);
+    let mut distance_to_target = RasterType::WithPixelType::<f32>::new_with_dimensions_of(target, unreachable * steps.horizontal);
     let mut mark = DenseRaster::<u8>::new_with_dimensions_of(target, MARK_TODO);
 
     let mut border = FiLo::new(rows, cols);
@@ -208,25 +241,39 @@ where
         }
     }
 
-    let sqrt2 = 2.0_f32.sqrt();
     while !border.is_empty() {
         let cell = border.pop_head();
         assert_eq!(mark[cell], MARK_BORDER);
         mark[cell] = MARK_DONE;
 
         visit_neighbour_cells(cell, rows, cols, |neighbour| {
-            handle_cell(1.0, cell, neighbour, &mut distance_to_target, &mut mark, &mut border);
+            handle_cell(
+                steps.axial(cell, neighbour),
+                cell,
+                neighbour,
+                &mut distance_to_target,
+                &mut mark,
+                &mut border,
+            );
         });
 
         visit_neighbour_diag_cells(cell, rows, cols, |neighbour| {
-            handle_cell(sqrt2, cell, neighbour, &mut distance_to_target, &mut mark, &mut border);
+            handle_cell(
+                steps.diagonal(cell, neighbour),
+                cell,
+                neighbour,
+                &mut distance_to_target,
+                &mut mark,
+                &mut border,
+            );
         });
     }
 
-    distance_to_target *= target.metadata().cell_size_x() as f32;
     distance_to_target
 }
 
+/// Shortest eight-neighbour path in planar CRS units, not exact Euclidean distance.
+/// Geographic grids yield degrees; reproject to a metric grid for metres.
 pub fn distance<RasterType>(target: &RasterType) -> RasterType::WithPixelType<f32>
 where
     RasterType: Array<Pixel = u8, Metadata = GeoReference>,
@@ -236,6 +283,7 @@ where
     distances_up_to(target, unreachable)
 }
 
+/// As [`distance`], in the target grid's planar units, respecting obstacle barriers.
 pub fn distance_with_obstacles<RasTarget, RasObstacles>(
     target: &RasTarget,
     obstacles: &RasObstacles,
@@ -256,6 +304,7 @@ where
     let mut byte_target = DenseArray::<u8, _>::new_with_dimensions_of(target, 0);
     let mut byte_obstacles = DenseArray::<u8, _>::new_with_dimensions_of(target, 0);
 
+    let steps = GridSteps::new(target.metadata());
     let rows = target.rows();
     let cols = target.columns();
     let mut border = FiLo::new(rows, cols);
@@ -286,7 +335,6 @@ where
         }
     }
 
-    let sqrt2 = 2.0_f32.sqrt();
     while !border.is_empty() {
         let cell = border.pop_head();
         assert_eq!(mark[cell], MARK_BORDER);
@@ -294,7 +342,7 @@ where
 
         visit_neighbour_cells(cell, rows, cols, |neighbour| {
             handle_cell_with_obstacles(
-                1.0,
+                steps.axial(cell, neighbour),
                 cell,
                 neighbour,
                 &byte_obstacles,
@@ -308,7 +356,7 @@ where
             BarrierDiagonals::Include => {
                 visit_neighbour_diag_cells(cell, rows, cols, |neighbour| {
                     handle_cell_with_obstacles(
-                        sqrt2,
+                        steps.diagonal(cell, neighbour),
                         cell,
                         neighbour,
                         &byte_obstacles,
@@ -321,7 +369,7 @@ where
             BarrierDiagonals::Exclude => {
                 visit_neighbour_diag_cells(cell, rows, cols, |neighbour| {
                     handle_cell_with_obstacles_diag(
-                        sqrt2,
+                        steps.diagonal(cell, neighbour),
                         cell,
                         neighbour,
                         &byte_obstacles,
@@ -334,7 +382,6 @@ where
         }
     }
 
-    distance_to_target *= target.metadata().cell_size_x() as f32;
     Ok(distance_to_target)
 }
 
@@ -940,6 +987,52 @@ where
     }
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::*;
+    use crate::{
+        GeoTransform, RasterSize,
+        array::{Columns, Rows},
+    };
+    use inf::allocate::aligned_vec_from_slice;
+
+    fn target(projection: &str, transform: [f64; 6], data: &[u8]) -> DenseRaster<u8> {
+        let size = RasterSize::with_rows_cols(Rows(2), Columns(2));
+        let meta = GeoReference::new(projection, size, GeoTransform::new(transform), None, None);
+        DenseRaster::new(meta, aligned_vec_from_slice(data)).unwrap()
+    }
+
+    #[test]
+    fn rectangular_steps_and_cutoff() -> Result<()> {
+        let raster = target("", [0., 10., 0., 0., 0., -30.], &[1, 0, 0, 0]);
+        let expected = [0., 10., 30., 10f32.hypot(30.)];
+        assert_eq!(distance(&raster).iter_values().collect::<Vec<_>>(), expected);
+        assert_eq!(distances_up_to(&raster, 2.).value(2), Some(20.));
+        let obstacles = DenseRaster::<u8>::filled_with(Some(0), raster.metadata().clone());
+        for mode in [BarrierDiagonals::Include, BarrierDiagonals::Exclude] {
+            let result = distance_with_obstacles(&raster, &obstacles, mode)?;
+            assert_eq!(result.iter_values().collect::<Vec<_>>(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn skew_distinguishes_diagonals() {
+        let transform = [0., 3., 1., 0., 4., -2.];
+        let left = distance(&target("", transform, &[1, 0, 0, 0]));
+        let right = distance(&target("", transform, &[0, 1, 0, 0]));
+        assert_eq!(left.value(1), Some(5.));
+        assert_eq!(left.value(3), Some(4f32.hypot(2.)));
+        assert_eq!(right.value(2), Some(2f32.hypot(6.)));
+    }
+
+    #[test]
+    fn geographic_distances_stay_in_degrees() {
+        let raster = target("EPSG:4326", [0., 0.25, 0., 0., 0., -0.5], &[1, 0, 0, 0]);
+        assert_eq!(distance(&raster).value(2), Some(0.5));
+    }
 }
 
 #[cfg(test)]

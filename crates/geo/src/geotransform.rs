@@ -19,6 +19,12 @@ impl GeoTransform {
         Self::new([top_left.x(), cell_size.x(), 0.0, top_left.y(), 0.0, cell_size.y()])
     }
 
+    /// Planar length of a grid displacement, independent of the origin.
+    pub(crate) fn offset_length(&self, dc: f64, dr: f64) -> f64 {
+        let [_, a, b, _, d, e] = self.0;
+        (a * dc + b * dr).hypot(d * dc + e * dr)
+    }
+
     pub fn apply_to_cell(&self, cell: Cell) -> Point<f64> {
         self.apply(cell.col as f64, cell.row as f64)
     }

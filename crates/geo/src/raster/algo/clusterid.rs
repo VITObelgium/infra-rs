@@ -75,7 +75,53 @@ where
     result
 }
 
-pub fn fuzzy_cluster_id<R>(ras: &R, radius_in_meter: f32) -> R::WithPixelType<i32>
+struct GridRadius {
+    grid: crate::GeoTransform,
+    radius: f64,
+    rows: i32,
+    cols: i32,
+}
+
+impl GridRadius {
+    fn new(meta: &GeoReference, radius: f32) -> Self {
+        let grid = meta.geo_transform();
+        let radius = f64::from(radius);
+        let [_, a, b, _, d, e] = grid.coefficients();
+        // Row norms of the inverse linear transform bound the circle in grid
+        // coordinates, even when skew lets displacements cancel each other.
+        let det = (a * e - b * d).abs();
+        let bound = |length: f64| {
+            if det == 0.0 {
+                i32::MAX
+            } else {
+                (radius * length / det).ceil() as i32
+            }
+        };
+        Self {
+            grid,
+            radius,
+            rows: bound(a.hypot(d)),
+            cols: bound(b.hypot(e)),
+        }
+    }
+
+    fn neighbours(&self, cell: Cell, size: RasterSize) -> impl Iterator<Item = Cell> + '_ {
+        let r0 = (cell.row - self.rows).max(0);
+        let c0 = (cell.col - self.cols).max(0);
+        let r1 = cell.row.saturating_add(self.rows).min(size.rows.count() - 1);
+        let c1 = cell.col.saturating_add(self.cols).min(size.cols.count() - 1);
+        (r0..=r1).flat_map(move |r| {
+            (c0..=c1).filter_map(move |c| {
+                let length = self.grid.offset_length(f64::from(c - cell.col), f64::from(r - cell.row));
+                (length <= self.radius).then_some(Cell::from_row_col(r, c))
+            })
+        })
+    }
+}
+
+/// Link cells within a planar centre-to-centre radius in CRS units (degrees
+/// on geographic grids). Reproject to a metric grid for a radius in metres.
+pub fn fuzzy_cluster_id<R>(ras: &R, radius_in_grid_units: f32) -> R::WithPixelType<i32>
 where
     R: Array<Metadata = GeoReference>,
     R::WithPixelType<i32>: ArrayCopy<i32, R>,
@@ -83,9 +129,7 @@ where
     let rows = ras.rows();
     let cols = ras.columns();
 
-    let radius = radius_in_meter / ras.metadata().cell_size_x() as f32;
-    let radius_in_cells = radius as i32;
-    let radius2 = (radius * radius) as i32;
+    let radius = GridRadius::new(ras.metadata(), radius_in_grid_units);
 
     let mut result = R::WithPixelType::<i32>::new_with_dimensions_of(ras, -9999);
     let mut mark = DenseArray::<u8, R::Metadata>::filled_with(Some(MARK_DONE), ras.metadata().clone());
@@ -122,40 +166,10 @@ where
                     mark[cell] = MARK_DONE;
                     result[cell] = cluster_id;
 
-                    let r0 = if cell.row - radius_in_cells < 0 {
-                        0
-                    } else {
-                        cell.row - radius_in_cells
-                    };
-                    let c0 = if cell.col - radius_in_cells < 0 {
-                        0
-                    } else {
-                        cell.col - radius_in_cells
-                    };
-                    let r1 = if cell.row + radius_in_cells > rows.count() - 1 {
-                        rows.count() - 1
-                    } else {
-                        cell.row + radius_in_cells
-                    };
-                    let c1 = if cell.col + radius_in_cells > cols.count() - 1 {
-                        cols.count() - 1
-                    } else {
-                        cell.col + radius_in_cells
-                    };
-
-                    for rr in r0..=r1 {
-                        let dr = rr - cell.row;
-                        let dr2 = dr * dr;
-
-                        for cc in c0..=c1 {
-                            let neighbour = Cell::from_row_col(rr, cc);
-                            if mark[neighbour] == MARK_TODO {
-                                let dc = cc - cell.col;
-                                if dr2 + dc * dc <= radius2 {
-                                    mark[neighbour] = MARK_BORDER;
-                                    border.push_back(neighbour);
-                                }
-                            }
+                    for neighbour in radius.neighbours(cell, ras.size()) {
+                        if mark[neighbour] == MARK_TODO {
+                            mark[neighbour] = MARK_BORDER;
+                            border.push_back(neighbour);
                         }
                     }
                 }
@@ -362,7 +376,7 @@ fn compute_fuzzy_cluster_id_with_obstacles_rc(
     background_id: &impl Array<Pixel = i32>,
     obstacles: &impl Array<Pixel = u8>,
     size: RasterSize,
-    radius: f32,
+    radius: &GridRadius,
     cluster_id: i32,
     mark: &mut DenseArray<u8>,
     border: &mut FiLo<Cell>,
@@ -377,39 +391,28 @@ fn compute_fuzzy_cluster_id_with_obstacles_rc(
         let c = border.pop_head();
         assert_eq!(mark[c], MARK_BORDER);
         mark[c] = MARK_DONE;
-        assert_eq!(result[c], 0);
+        assert!(result.cell_is_nodata(c));
         result[c] = cluster_id;
 
-        let r0 = (c.row - (radius + 0.5) as i32).max(0);
-        let c0 = (c.col - (radius + 0.5) as i32).max(0);
-        let r1 = (c.row + (radius + 0.5) as i32).min(size.rows.count() - 1);
-        let c1 = (c.col + (radius + 0.5) as i32).min(size.cols.count() - 1);
-
-        for rr in r0..=r1 {
-            for cc in c0..=c1 {
-                let dr = rr - c.row;
-                let dc = cc - c.col;
-                if dr * dr + dc * dc <= (radius * radius) as i32 {
-                    let clcl = Cell::from_row_col(rr, cc);
-                    if items[clcl] == items[cell]
-                        && background_id[clcl] == background_id[cell]
-                        && mark[clcl] == MARK_TODO
-                        && !is_blocked_path(c, clcl, obstacles)
-                    {
-                        assert_eq!(result[clcl], 0);
-                        mark[clcl] = MARK_BORDER;
-                        border.push_back(clcl);
-                    }
-                }
+        for clcl in radius.neighbours(c, size) {
+            if items[clcl] == items[cell]
+                && background_id[clcl] == background_id[cell]
+                && mark[clcl] == MARK_TODO
+                && !is_blocked_path(c, clcl, obstacles)
+            {
+                assert!(result.cell_is_nodata(clcl));
+                mark[clcl] = MARK_BORDER;
+                border.push_back(clcl);
             }
         }
     }
 }
 
+/// Use the same planar radius as [`fuzzy_cluster_id`], respecting obstacles.
 pub fn fuzzy_cluster_id_with_obstacles<R>(
     items: &R,
     obstacles: &impl Array<Pixel = u8, Metadata = R::Metadata>,
-    radius_in_meter: f32,
+    radius_in_grid_units: f32,
 ) -> Result<R>
 where
     R: Array<Pixel = i32, Metadata = GeoReference> + ArrayCopy<i32, R>,
@@ -419,7 +422,7 @@ where
     let rows = items.rows();
     let cols = items.columns();
     let mut result = R::filled_with_nodata(items.metadata().clone());
-    let radius = radius_in_meter / items.metadata().cell_size_x() as f32;
+    let radius = GridRadius::new(items.metadata(), radius_in_grid_units);
 
     let mut mark = DenseArray::<u8>::filled_with(Some(MARK_TODO), RasterMetadata::sized_for_type::<u8>(items.size()));
     let mut border = FiLo::new(rows, cols);
@@ -445,7 +448,7 @@ where
                         &background_id,
                         obstacles,
                         items.metadata().size(),
-                        radius,
+                        &radius,
                         cluster_id,
                         &mut mark,
                         &mut border,
@@ -458,6 +461,41 @@ where
     }
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod radius_tests {
+    use super::*;
+    use crate::{
+        GeoTransform,
+        array::{Columns, Rows},
+        raster::DenseRaster,
+    };
+    use inf::allocate::aligned_vec_from_slice;
+
+    #[test]
+    fn rectangular_radius_respects_both_axes_with_and_without_obstacles() -> Result<()> {
+        let size = RasterSize::with_rows_cols(Rows(2), Columns(2));
+        let meta = GeoReference::new("", size, GeoTransform::new([0., 10., 0., 0., 0., -30.]), None, None);
+        let items = DenseRaster::<i32>::filled_with(Some(1), meta.clone());
+        let obstacles = DenseRaster::<u8>::filled_with(Some(0), meta);
+        for (radius, expected) in [(10., [1, 1, 2, 2]), (30., [1, 1, 1, 1])] {
+            assert_eq!(fuzzy_cluster_id(&items, radius).iter_values().collect::<Vec<_>>(), expected);
+            let result = fuzzy_cluster_id_with_obstacles(&items, &obstacles, radius)?;
+            assert_eq!(result.iter_values().collect::<Vec<_>>(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn skew_can_bring_distant_indices_within_radius() -> Result<()> {
+        let size = RasterSize::with_rows_cols(Rows(2), Columns(3));
+        let meta = GeoReference::new("", size, GeoTransform::new([0., 10., -20., 0., 0., -1.]), None, None);
+        let items = DenseRaster::<i32>::new(meta, aligned_vec_from_slice(&[1, 0, 0, 0, 0, 1]))?;
+        assert_eq!(fuzzy_cluster_id(&items, 1.).value(5), Some(1));
+        assert_eq!(fuzzy_cluster_id(&items, 0.9).value(5), Some(2));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
