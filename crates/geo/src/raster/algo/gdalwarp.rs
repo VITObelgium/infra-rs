@@ -221,7 +221,7 @@ pub fn warp_to_disk_cli(
             return Err(Error::Runtime("GDAL Warp: invalid arguments".to_string()));
         }
 
-        gdal::Dataset::from_c_dataset(gdalinterop::check_pointer(handle, "GDALWarp")?);
+        gdal::Dataset::from_c_dataset(gdalinterop::check_pointer(handle, "GDALWarp")?).close()?;
     }
 
     Ok(())

@@ -271,43 +271,65 @@ fn calculate_band_scaling(source_band: &gdal::raster::RasterBand<'_>, index: usi
     })
 }
 
-fn scale_cog(cog_path: &Path, opts: CogCreationOptions) -> Result<()> {
+fn scale_cog(cog_path: &Path, scaled_path: &Path, opts: CogCreationOptions) -> Result<()> {
     // Default scaling from 0 to max value is not sufficient for preserving the nodata values
     // So we explicitely need to set the scaling range for each band
 
     let mut translate_options = create_scaled_cog_output_args(&opts)?;
     let output_max = opts.output_data_type.unwrap_or(ArrayDataType::Uint8).default_nodata_value() - 1.0;
-    let scaled_tmp_path = cog_path.with_file_name(format!(".temp.{}", cog_path.file_name().unwrap().to_string_lossy()));
-    {
-        let source = raster::formats::gdal::open_dataset_read_only(cog_path)?;
-        // Set inverse scaling metadata on a VRT, not on a completed COG whose layout must remain intact.
-        let scaled_source = raster::algo::gdal::translate(&source, Path::new(""), &["-of".into(), "VRT".into()])?;
+    let source = raster::formats::gdal::open_dataset_read_only(cog_path)?;
+    // Set inverse scaling metadata on a VRT, not on a completed COG whose layout must remain intact.
+    let scaled_source = raster::algo::gdal::translate(&source, Path::new(""), &["-of".into(), "VRT".into()])?;
 
-        for index in 1..=source.raster_count() {
-            let source_band = source.rasterband(index)?;
-            let scaling = calculate_band_scaling(&source_band, index, output_max)?;
-            translate_options.extend([
-                if source.raster_count() == 1 {
-                    "-scale".to_string()
-                } else {
-                    format!("-scale_{index}")
-                },
-                scaling.src_min.to_string(),
-                scaling.src_max.to_string(),
-                "0".to_string(),
-                scaling.dst_max.to_string(),
-            ]);
+    for index in 1..=source.raster_count() {
+        let source_band = source.rasterband(index)?;
+        let scaling = calculate_band_scaling(&source_band, index, output_max)?;
+        translate_options.extend([
+            if source.raster_count() == 1 {
+                "-scale".to_string()
+            } else {
+                format!("-scale_{index}")
+            },
+            scaling.src_min.to_string(),
+            scaling.src_max.to_string(),
+            "0".to_string(),
+            scaling.dst_max.to_string(),
+        ]);
 
-            // The scale and metedata have to be explicitely set, otherwise they are not included in scaled cog metadata
-            let mut band = scaled_source.rasterband(index)?;
-            band.set_scale(scaling.scale)?;
-            band.set_offset(scaling.offset)?;
-        }
-
-        raster::algo::gdal::translate(&scaled_source, &scaled_tmp_path, &translate_options)?;
+        // The scale and metedata have to be explicitely set, otherwise they are not included in scaled cog metadata
+        let mut band = scaled_source.rasterband(index)?;
+        band.set_scale(scaling.scale)?;
+        band.set_offset(scaling.offset)?;
     }
 
-    std::fs::rename(&scaled_tmp_path, cog_path)?;
+    raster::algo::gdal::translate(&scaled_source, scaled_path, &translate_options)?.close()?;
+    Ok(())
+}
+
+fn warp_cog(
+    source: &gdal::Dataset,
+    output: &Path,
+    options: &[String],
+    opts: CogCreationOptions,
+    progress: Option<&mut dyn FnMut(f64)>,
+) -> Result<()> {
+    let warp_options = vec![("INIT_DEST".into(), "NO_DATA".into())];
+    if !opts.scale {
+        return raster::algo::gdal::warp_to_disk_cli(source, output, options, &warp_options, progress);
+    }
+
+    // Keep GDAL sidecars private too, and ensure the final rename stays on the same filesystem.
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let staging = tempfile::tempdir_in(parent)?;
+    let raw = staging.path().join("warped.tif");
+    let scaled = staging.path().join("scaled.tif");
+    raster::algo::gdal::warp_to_disk_cli(source, &raw, options, &warp_options, progress)?;
+    scale_cog(&raw, &scaled, opts)?;
+    std::fs::rename(scaled, output)?;
     Ok(())
 }
 
@@ -336,13 +358,7 @@ pub fn create_multiband_cog_tiles(
     let src_ds = gdal::programs::raster::build_vrt(None, &datasets, Some(vrt_options))?;
     let src_ds = with_data_bounds(&src_ds, None)?;
     let options = create_gdal_warp_args(&file_paths[0], opts)?;
-    raster::algo::gdal::warp_to_disk_cli(&src_ds, output, &options, &vec![("INIT_DEST".into(), "NO_DATA".into())], progress)?;
-
-    if opts.scale {
-        scale_cog(output, opts)?;
-    }
-
-    Ok(())
+    warp_cog(&src_ds, output, &options, opts, progress)
 }
 
 fn with_data_bounds(source: &gdal::Dataset, source_srs: Option<&str>) -> Result<gdal::Dataset> {
@@ -438,12 +454,7 @@ pub(super) fn create_cog_tiles_for_band(
     let src_ds = raster::formats::gdal::open_dataset_read_only(input)?;
     let src_ds = create_single_band_vrt(src_ds, band_index)?;
     let src_ds = with_data_bounds(&src_ds, source_srs)?;
-    raster::algo::gdal::warp_to_disk_cli(&src_ds, output, &options, &vec![("INIT_DEST".into(), "NO_DATA".into())], None)?;
-    if opts.scale {
-        scale_cog(output, opts)?;
-    }
-
-    Ok(())
+    warp_cog(&src_ds, output, &options, opts, None)
 }
 
 pub fn create_cog_tiles(input: &Path, output: &Path, opts: CogCreationOptions) -> Result<()> {
@@ -454,12 +465,7 @@ pub fn create_cog_tiles(input: &Path, output: &Path, opts: CogCreationOptions) -
     let src_ds = create_vrt_with_nodata(src_ds, 1)?;
     let src_ds = with_data_bounds(&src_ds, None)?;
 
-    raster::algo::gdal::warp_to_disk_cli(&src_ds, output, &options, &vec![("INIT_DEST".into(), "NO_DATA".into())], None)?;
-    if opts.scale {
-        scale_cog(output, opts)?;
-    }
-
-    Ok(())
+    warp_cog(&src_ds, output, &options, opts, None)
 }
 
 #[cfg(test)]
@@ -545,6 +551,28 @@ mod tests {
         let source = raster::formats::gdal::BorrowedMemDataset::from_slice(&georef, &[1_u8; 4])?.to_owned_dataset()?;
         let vrt = with_data_bounds(&source, Some("EPSG:4326"))?;
         assert_eq!(vrt.metadata_item("data_bounds", "").as_deref(), Some("[4,51,5,52]"));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_scaling_preserves_existing_destination_and_cleans_staging() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let input = testutils::workspace_test_data_dir().join("landusebyte.tif");
+        let output = tmp.path().join("existing.tif");
+        std::fs::write(&output, b"previous contents")?;
+        let opts = CogCreationOptions {
+            scale: true,
+            output_data_type: Some(ArrayDataType::Float32),
+            zoom_level_strategy: ZoomLevelStrategy::Manual(7),
+            ..Default::default()
+        };
+        let error = create_cog_tiles(&input, &output, opts).unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidArgument(ref msg) if msg.contains("Scaling only supports")),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&output)?, b"previous contents");
+        assert_eq!(std::fs::read_dir(tmp.path())?.count(), 1);
         Ok(())
     }
 
