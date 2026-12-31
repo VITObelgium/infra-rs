@@ -27,27 +27,45 @@ pub fn intersect_georeference(src_meta: &GeoReference, dst_meta: &GeoReference) 
         return Err(Error::InvalidArgument("Extent cellsize is zero".to_string()));
     }
 
-    let cell_size = src_meta.cell_size();
-    let src_bbox = src_meta.bounding_box();
-    let dst_bbox = dst_meta.bounding_box();
+    for grid in [src_meta, dst_meta] {
+        let coefficients = grid.geo_transform().coefficients();
+        if !coefficients.iter().all(|v| v.is_finite()) || coefficients[2] != 0.0 || coefficients[4] != 0.0 {
+            return Err(Error::InvalidArgument("Window reads require finite, axis-aligned grids".into()));
+        }
+    }
 
-    let intersect = src_bbox.intersection(&dst_bbox);
+    // Round the grid translation once. Rounding the intersection size separately
+    // can make offset + size exceed the destination by one pixel.
+    let delta = dst_meta.top_left() - src_meta.top_left();
+    let (src_col_offset, dst_col_offset, cols) =
+        intersect_axis(src_meta.columns().count(), dst_meta.columns().count(), delta.x() / src_cellsize.x())?;
+    let (src_row_offset, dst_row_offset, rows) =
+        intersect_axis(src_meta.rows().count(), dst_meta.rows().count(), delta.y() / src_cellsize.y())?;
+    if rows == 0 || cols == 0 {
+        return Ok(CutOut::default());
+    }
+    Ok(CutOut {
+        src_col_offset,
+        dst_col_offset,
+        src_row_offset,
+        dst_row_offset,
+        rows,
+        cols,
+    })
+}
 
-    // Calulate the cell in the source extent that corresponds to the top left cell of the intersect
-    // Take the nearest one, otherwise in case of non-integer cell sizes, we might take a cell to the left,
-    // because the cell index is e.g 32.99999999 due to floating point precision issues.
-    let intersect_top_left_cell = src_meta.point_to_nearest_cell(intersect.top_left());
-
-    let result = CutOut {
-        src_col_offset: intersect_top_left_cell.col,
-        src_row_offset: intersect_top_left_cell.row,
-        rows: (intersect.height() / cell_size.y()).abs().round() as i32,
-        cols: (intersect.width() / cell_size.x()).round() as i32,
-        dst_col_offset: ((intersect.top_left().x() - dst_bbox.top_left().x()) / cell_size.x()).round() as i32,
-        dst_row_offset: ((dst_bbox.top_left().y() - intersect.top_left().y()) / cell_size.y().abs()).round() as i32,
-    };
-
-    Ok(result)
+fn intersect_axis(src: i32, dst: i32, shift: f64) -> Result<(i32, i32, i32)> {
+    if src < 0 || dst < 0 || !shift.is_finite() {
+        return Err(Error::InvalidArgument("Invalid raster window dimensions or origin".into()));
+    }
+    if (shift - shift.round()).abs() > 1e-6 {
+        return Err(Error::InvalidArgument(
+            "Raster origins differ by a fractional pixel; resampling required".into(),
+        ));
+    }
+    let src_offset = shift.round().clamp(0.0, f64::from(src)) as i32;
+    let dst_offset = (-shift).round().clamp(0.0, f64::from(dst)) as i32;
+    Ok((src_offset, dst_offset, (src - src_offset).min(dst - dst_offset)))
 }
 
 #[cfg(test)]
@@ -57,6 +75,19 @@ mod tests {
     use crate::{Cell, CellSize, Columns, GeoTransform, Point, RasterSize, Rows};
 
     use super::*;
+
+    #[test]
+    fn windows_reject_half_cells_and_allow_roundoff_and_touching_edges() {
+        let grid =
+            |x, y| GeoReference::with_top_left_origin("", RasterSize::square(2), Point::new(x, y), CellSize::square(1.), None::<f64>);
+        let src = grid(0., 0.);
+        for dst in [grid(-0.5, 0.), grid(0., 0.5), grid(0.5, 0.), grid(0., -0.5)] {
+            assert!(intersect_georeference(&src, &dst).is_err());
+        }
+        assert_eq!(intersect_georeference(&src, &grid(2., 0.)).unwrap(), CutOut::default());
+        let cut = intersect_georeference(&src, &grid(-1. + 1e-10, 0.)).unwrap();
+        assert_eq!((cut.dst_col_offset, cut.cols, cut.rows), (1, 1, 2));
+    }
 
     #[test]
     fn test_intersect_metadata() {

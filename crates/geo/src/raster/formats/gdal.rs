@@ -81,7 +81,7 @@ impl GdalRasterIO {
         // Error if the requeated data type can not hold the nodata value of the raster
         check_if_metadata_fits(meta.nodata(), self.data_type(band_index)?, data_type)?;
 
-        let cut_out_smaller_than_extent = (region.rows() * region.columns()) != (cut_out.rows * cut_out.cols) as usize;
+        let cut_out_smaller_than_extent = region.rows().count() != cut_out.rows || region.columns().count() != cut_out.cols;
         let mut dst_meta = region.clone();
         if let Some(nodata) = meta.nodata() {
             dst_meta.set_nodata(Some(nodata));
@@ -106,7 +106,7 @@ impl GdalRasterIO {
             }
         }
 
-        if cut_out.cols * cut_out.rows > 0 {
+        if cut_out.cols > 0 && cut_out.rows > 0 {
             read_region_from_dataset(
                 band_index,
                 &cut_out,
@@ -556,20 +556,17 @@ fn read_region_from_dataset(
     data_cols: i32,
     data_type: ArrayDataType,
 ) -> Result<()> {
-    let mut data_ptr = data.as_mut_ptr();
-    if cut.dst_row_offset > 0 {
-        data_ptr = unsafe { data_ptr.add((cut.dst_row_offset * data_cols) as usize * data_type.bytes() as usize) };
-    }
-
-    if cut.dst_col_offset > 0 {
-        data_ptr = unsafe { data_ptr.add(cut.dst_col_offset as usize * data_type.bytes() as usize) };
-    }
+    let range = window_bytes(cut, ds.raster_size(), data_cols, data_type.bytes() as usize, data.len())
+        .ok_or_else(|| Error::InvalidArgument("Raster window exceeds source or destination".into()))?;
+    let data_ptr = data[range].as_mut_ptr();
 
     let raster_band = ds.rasterband(band_nr)?;
     let window = (cut.src_col_offset, cut.src_row_offset);
     let window_size = (cut.cols, cut.rows);
     let size = window_size;
 
+    // SAFETY: window_bytes checks both rectangles and the last byte reached
+    // with this line stride. GDAL writes only during the call.
     unsafe {
         check_rc(gdal_sys::GDALRasterIOEx(
             raster_band.c_rasterband(),
@@ -589,6 +586,49 @@ fn read_region_from_dataset(
     }
 
     Ok(())
+}
+
+fn window_bytes(cut: &CutOut, source: (usize, usize), stride: i32, bytes: usize, len: usize) -> Option<std::ops::Range<usize>> {
+    let rows = usize::try_from(cut.rows).ok()?;
+    let cols = usize::try_from(cut.cols).ok()?;
+    let row = usize::try_from(cut.dst_row_offset).ok()?;
+    let col = usize::try_from(cut.dst_col_offset).ok()?;
+    let stride = usize::try_from(stride).ok()?;
+    if rows == 0
+        || cols == 0
+        || col.checked_add(cols)? > stride
+        || usize::try_from(cut.src_col_offset).ok()?.checked_add(cols)? > source.0
+        || usize::try_from(cut.src_row_offset).ok()?.checked_add(rows)? > source.1
+    {
+        return None;
+    }
+    let start = row.checked_mul(stride)?.checked_add(col)?;
+    let end = start
+        .checked_add((rows - 1).checked_mul(stride)?)?
+        .checked_add(cols)?
+        .checked_mul(bytes)?;
+    (end <= len).then_some(start.checked_mul(bytes)?..end)
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn bounds_include_final_strided_row() {
+        let mut cut = CutOut {
+            rows: 2,
+            cols: 2,
+            dst_row_offset: 1,
+            dst_col_offset: 1,
+            ..Default::default()
+        };
+        assert_eq!(window_bytes(&cut, (2, 2), 3, 4, 36), Some(16..36));
+        assert_eq!(window_bytes(&cut, (2, 2), 3, 4, 35), None);
+        assert_eq!(window_bytes(&cut, (2, 2), 2, 4, 36), None);
+        cut.src_col_offset = 1;
+        assert_eq!(window_bytes(&cut, (2, 2), 3, 4, 36), None);
+    }
 }
 
 fn fits_in_type(data_type: ArrayDataType, value: f64) -> bool {
