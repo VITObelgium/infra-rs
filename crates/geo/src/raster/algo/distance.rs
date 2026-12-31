@@ -7,10 +7,9 @@ use crate::{
     },
 };
 use crate::{ArrayNum, array};
-use num::{Bounded, NumCast, Zero};
+use num::{NumCast, Zero};
 
 use super::clusterutils::{FiLo, MARK_BORDER, MARK_TODO};
-use super::nodata;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarrierDiagonals {
@@ -57,7 +56,7 @@ fn handle_sum_le_time_distance_cell(
     let cell_travel_time: f32 = NumCast::from(travel_time[cell]).expect("Failed to cast travel time to f32");
     let new_cell_travel_time: f32 = NumCast::from(travel_time[new_cell]).expect("Failed to cast travel time to f32");
 
-    let alternative_dist = distance_to_target[cell] + delta_d / 2.0_f32 * (cell_travel_time + new_cell_travel_time);
+    let alternative_dist = distance_to_target[cell] + delta_d * (0.5 * cell_travel_time + 0.5 * new_cell_travel_time);
     let d = &mut distance_to_target[new_cell];
     if *d > alternative_dist {
         *d = alternative_dist;
@@ -102,6 +101,10 @@ fn handle_cell_value_at_closest_travel_target(
     mark: &mut impl Array<Pixel = u8>,
     border: &mut FiLo<Cell>,
 ) {
+    if distance_to_target.cell_is_nodata(new_cell) {
+        return;
+    }
+
     let new_cell_travel_time: f32 = NumCast::from(travel_time[new_cell]).expect("Failed to cast travel time to f32");
 
     let alternative_dist = distance_to_target[cell] + delta_d * new_cell_travel_time;
@@ -335,6 +338,16 @@ where
     Ok(distance_to_target)
 }
 
+fn validate_travel_costs<R: Array>(costs: &R) -> Result<()> {
+    for cost in costs.iter_values() {
+        if cost < R::Pixel::zero() || !<f32 as NumCast>::from(cost).is_some_and(f32::is_finite) {
+            return Err(Error::InvalidArgument("Travel costs must be nonnegative and finite as f32".into()));
+        }
+    }
+    Ok(())
+}
+
+/// Missing targets or costs are nodata barriers. Data costs must be finite and nonnegative.
 pub fn travel_distances_up_to<TargetRaster, RasterType>(
     target: &TargetRaster,
     travel_time: &RasterType,
@@ -350,6 +363,8 @@ where
             "Target raster dimensions should match travel time raster dimensions".into(),
         ));
     }
+
+    validate_travel_costs(travel_time)?;
 
     let rows = target.rows();
     let cols = target.columns();
@@ -408,6 +423,7 @@ where
     Ok(distance_to_target)
 }
 
+/// Unbounded [`travel_distances_up_to`]; unreachable cells have infinite distance.
 pub fn travel_distance<TargetRaster, RasterType>(target: &TargetRaster, travel_time: &RasterType) -> Result<RasterType::WithPixelType<f32>>
 where
     TargetRaster: Array<Pixel = u8>,
@@ -568,6 +584,8 @@ where
     Ok(value_at_closest_target)
 }
 
+/// Propagate values from nonzero targets. Missing targets, costs or values are
+/// nodata barriers; unreachable data cells retain zero. Costs must be finite and nonnegative.
 pub fn value_at_closest_travel_target<TResult, TargetRaster, TravelRaster, ValueRaster>(
     target: &TargetRaster,
     travel_times: &TravelRaster,
@@ -581,73 +599,10 @@ where
     ValueRaster::WithPixelType<TResult>: ArrayCopy<TResult, ValueRaster>,
     ValueRaster::WithPixelType<f32>: ArrayCopy<f32, ValueRaster>,
 {
-    if target.size() != value.size() || target.size() != travel_times.size() {
-        return Err(Error::InvalidArgument(
-            "Target, travel times, and value map dimensions should be the same".into(),
-        ));
-    }
-
-    let rows = target.rows();
-    let cols = target.columns();
-    let unreachable = f32::INFINITY;
-
-    let mut value_at_closest_target = ValueRaster::WithPixelType::<TResult>::new_with_dimensions_of(value, TResult::zero());
-    let mut distance_to_target = ValueRaster::WithPixelType::<f32>::new_with_dimensions_of(value, unreachable);
-
-    let mut mark = DenseArray::<u8, TargetRaster::Metadata>::new_with_dimensions_of(target, MARK_TODO);
-    let mut border = FiLo::new(rows, cols);
-
-    for r in 0..rows.count() {
-        for c in 0..cols.count() {
-            let cell = Cell::from_row_col(r, c);
-            if value.cell_is_nodata(cell) {
-                value_at_closest_target.set_cell_value(cell, None);
-                distance_to_target.set_cell_value(cell, None);
-            } else if target[cell] != TargetRaster::Pixel::zero() {
-                distance_to_target[cell] = 0.0;
-                value_at_closest_target[cell] = NumCast::from(value[cell]).expect("Failed to cast value to TResult");
-                mark[cell] = MARK_BORDER;
-                border.push_back(cell);
-            }
-        }
-    }
-
-    let sqrt2 = 2.0_f32.sqrt();
-    while !border.is_empty() {
-        let cell = border.pop_head();
-        assert_eq!(mark[cell], MARK_BORDER);
-        mark[cell] = MARK_DONE;
-
-        visit_neighbour_cells(cell, rows, cols, |neighbour| {
-            handle_cell_value_at_closest_travel_target(
-                1.0,
-                cell,
-                neighbour,
-                &mut distance_to_target,
-                &mut value_at_closest_target,
-                travel_times,
-                &mut mark,
-                &mut border,
-            );
-        });
-
-        visit_neighbour_diag_cells(cell, rows, cols, |neighbour| {
-            handle_cell_value_at_closest_travel_target(
-                sqrt2,
-                cell,
-                neighbour,
-                &mut distance_to_target,
-                &mut value_at_closest_target,
-                travel_times,
-                &mut mark,
-                &mut border,
-            );
-        });
-    }
-
-    Ok(value_at_closest_target)
+    value_at_closest_less_than_travel_target(target, travel_times, f32::INFINITY, value)
 }
 
+/// Like [`value_at_closest_travel_target`], with an exclusive travel-time limit for propagation.
 pub fn value_at_closest_less_than_travel_target<TResult, TargetRaster, TravelRaster, ValueRaster>(
     target: &TargetRaster,
     travel_times: &TravelRaster,
@@ -668,6 +623,8 @@ where
         ));
     }
 
+    validate_travel_costs(travel_times)?;
+
     let rows = target.rows();
     let cols = target.columns();
     let unreachable = max_travel_time;
@@ -681,7 +638,7 @@ where
     for r in 0..rows.count() {
         for c in 0..cols.count() {
             let cell = Cell::from_row_col(r, c);
-            if value.cell_is_nodata(cell) {
+            if target.cell_is_nodata(cell) || travel_times.cell_is_nodata(cell) || value.cell_is_nodata(cell) {
                 value_at_closest_target.set_cell_value(cell, None);
                 distance_to_target.set_cell_value(cell, None);
             } else if target[cell] != TargetRaster::Pixel::zero() {
@@ -852,13 +809,7 @@ where
         return Err(Error::InvalidArgument("max_resistance should be positive".into()));
     }
 
-    for i in 0..resistance_map.len() {
-        if let Some(v) = resistance_map.value(i)
-            && v < ResistanceRaster::Pixel::zero()
-        {
-            return Err(Error::InvalidArgument("resistance may not be negative".into()));
-        }
-    }
+    validate_travel_costs(resistance_map)?;
 
     let rows = mask.rows();
     let cols = mask.columns();
@@ -918,13 +869,7 @@ where
         return Err(Error::InvalidArgument("maxResistance should be positive".into()));
     }
 
-    for i in 0..resistance_map.len() {
-        if let Some(v) = resistance_map.value(i)
-            && v < ResistanceRaster::Pixel::zero()
-        {
-            return Err(Error::InvalidArgument("resistance may not be negative".into()));
-        }
-    }
+    validate_travel_costs(resistance_map)?;
 
     let rows = targets.rows();
     let cols = targets.columns();
@@ -936,12 +881,6 @@ where
     let mut mark = DenseArray::<u8, _>::new_with_dimensions_of(targets, MARK_TODO);
     let mut added = DenseArray::<u8, _>::new_with_dimensions_of(targets, 0);
     let mut border = FiLo::new(rows, cols);
-
-    // FLT_MAX/4 allows to add 2 x sqrt(2) of them and still be less than FLT_MAX
-    let resistance = nodata::replace_nodata(
-        resistance_map,
-        ResistanceRaster::Pixel::max_value() / <ResistanceRaster::Pixel as NumCast>::from(4.0).expect("Failed to cast 4.0"),
-    );
 
     for r in 0..rows.count() {
         for c in 0..cols.count() {
@@ -980,7 +919,7 @@ where
                         neighbour,
                         &mut distance_to_target,
                         &mut mark,
-                        &resistance,
+                        resistance_map,
                         &mut border,
                     );
                 });
@@ -992,7 +931,7 @@ where
                         neighbour,
                         &mut distance_to_target,
                         &mut mark,
-                        &resistance,
+                        resistance_map,
                         &mut border,
                     );
                 });
@@ -1001,6 +940,59 @@ where
     }
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod travel_tests {
+    use super::*;
+    use crate::{
+        RasterSize,
+        array::{Columns, Rows},
+    };
+    use inf::allocate::aligned_vec_from_slice;
+
+    fn row<T: ArrayNum>(values: &[T]) -> DenseRaster<T> {
+        let size = RasterSize::with_rows_cols(Rows(1), Columns(values.len() as i32));
+        DenseRaster::new(GeoReference::without_spatial_reference(size, None), aligned_vec_from_slice(values)).unwrap()
+    }
+
+    #[test]
+    fn invalid_costs_are_rejected_before_relaxation() {
+        let targets = row(&[1u8, 0]);
+        for bad in [-2.0, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, -f64::MIN_POSITIVE] {
+            let costs = row(&[1.0, bad]);
+            assert!(matches!(travel_distance(&targets, &costs), Err(Error::InvalidArgument(_))));
+            assert!(value_at_closest_travel_target::<u8, _, _, _>(&targets, &costs, &targets).is_err());
+            assert!(sum_within_travel_distance::<u32, _, _, _>(&targets, &costs, &targets, 5.0, false).is_err());
+            assert!(sum_targets_within_travel_distance::<u32, _, _>(&targets, &costs, 5.0).is_err());
+        }
+    }
+
+    #[test]
+    fn missing_cells_cannot_seed_or_pass_values() -> Result<()> {
+        let targets = row(&[u8::MAX, 0, 1, 0, 1, 0]);
+        let costs = row(&[0u8, 0, u8::MAX, 0, 1, 1]);
+        let values = row(&[9u8, 0, 8, 0, u8::MAX, 0]);
+        let result = value_at_closest_less_than_travel_target::<u8, _, _, _>(&targets, &costs, 10.0, &values)?;
+        assert_eq!(result.iter_opt().collect::<Vec<_>>(), [None, Some(0), None, Some(0), None, Some(0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_cost_strip_blocks_even_large_budgets() -> Result<()> {
+        let targets = row(&[1u8, 0, 0, 0]);
+        let costs = row(&[0u8, 0, u8::MAX, 1]);
+        let distance = travel_distance(&targets, &costs)?;
+        assert_eq!(
+            distance.iter_opt().collect::<Vec<_>>(),
+            [Some(0.0), Some(0.0), None, Some(f32::INFINITY)]
+        );
+        let values = value_at_closest_travel_target::<u8, _, _, _>(&targets, &costs, &targets)?;
+        assert_eq!(values.iter_opt().collect::<Vec<_>>(), [Some(1), Some(1), None, Some(0)]);
+        let sums = sum_targets_within_travel_distance::<u32, _, _>(&targets, &costs, 500.0)?;
+        assert_eq!(sums.value(3), Some(0));
+        Ok(())
+    }
 }
 
 #[cfg(test)]

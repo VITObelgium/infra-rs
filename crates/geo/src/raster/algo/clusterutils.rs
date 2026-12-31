@@ -24,7 +24,7 @@ pub fn handle_time_cell<T>(
 ) where
     T: ArrayNum,
 {
-    if distance_to_target.cell_is_nodata(cell) || distance_to_target.cell_is_nodata(new_cell) {
+    if travel_time.cell_is_nodata(new_cell) || distance_to_target.cell_is_nodata(cell) || distance_to_target.cell_is_nodata(new_cell) {
         return;
     }
 
