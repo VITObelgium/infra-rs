@@ -65,6 +65,7 @@ fn fixture_dataset(tile: Tile, sparse_second_band: bool) -> Result<gdal::Dataset
     for index in 1..=3 {
         write_fixture_band(&dataset, index, sparse_second_band)?;
     }
+    dataset.rasterband(1)?.get_statistics(true, false)?.unwrap();
     Ok(dataset)
 }
 
@@ -94,6 +95,8 @@ fn enumerates_bands_with_unique_ids_metadata_and_shared_reader() -> Result<()> {
     let fixture = Fixture::new(false, "NONE")?;
     let layers = fixture.layers()?;
     assert_eq!(layers.len(), 3);
+    assert!(geo::geotiff::GeoTiffMetadata::from_file(&fixture.path)?.statistics.is_some());
+    let arrays = read(&layers[0], &fixture.request(), 1..4)?;
     let ids: std::collections::HashSet<_> = layers.iter().map(|layer| layer.id).collect();
     assert_eq!(ids.len(), 3);
     for (index, layer) in layers.iter().enumerate() {
@@ -107,6 +110,13 @@ fn enumerates_bands_with_unique_ids_metadata_and_shared_reader() -> Result<()> {
                 offset: 100.0
             })
         );
+        let grid = layer.geo_reference.as_ref().unwrap();
+        assert_eq!(layer.nodata, Some(f64::from(u16::MAX)));
+        assert_eq!(grid.nodata(), layer.nodata);
+        assert_eq!(grid.scale(), layer.scale);
+        assert!(layer.min_value.is_nan() && layer.max_value.is_nan());
+        assert!(arrays[index].as_slice()[0].is_nan());
+        assert_eq!(arrays[index].as_slice()[8 * 256], (index + 1) as f32 * 10.0);
         assert!(Arc::ptr_eq(
             layer.tileprovider_data.as_ref().unwrap(),
             layers[0].tileprovider_data.as_ref().unwrap()

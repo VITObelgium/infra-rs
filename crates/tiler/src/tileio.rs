@@ -424,6 +424,7 @@ fn metadata_for_band(
         geo_reference: Some(spatial.geo_reference.clone()),
         tileprovider_data: None,
     };
+    metadata.sync_band_georeference();
     if opts.calculate_stats {
         update_band_statistics(&raster_band, &mut metadata);
     }
@@ -486,6 +487,7 @@ mod tests {
         };
         let layers = create_metadata_for_file(&path, &options)?;
         assert_eq!(layers.len(), 3);
+        let dataset = formats::gdal::open_dataset_read_only(&path)?;
         let bounds = layers[0].bounds;
         assert!((-10.0..-8.0).contains(&bounds[0]) && (38.0..40.0).contains(&bounds[1]));
         for (index, layer) in layers.iter().enumerate() {
@@ -503,7 +505,14 @@ mod tests {
                     offset: band as f64 * 100.0
                 })
             );
+            let grid = layer.geo_reference.as_ref().unwrap();
+            assert_eq!(grid.nodata(), layer.nodata);
+            assert_eq!(grid.scale(), layer.scale);
             assert_eq!((layer.min_value, layer.max_value), (band as f32 * 10.0, band as f32 * 10.0 + 5.0));
+            let pixels = dataset
+                .rasterband(layer.band_nr.unwrap())?
+                .read_as::<f64>((0, 0), (2, 1), (2, 1), None)?;
+            assert_eq!(pixels.data(), &[band as f64 * 10.0, grid.nodata().unwrap()]);
         }
         assert!(layers.windows(2).all(|pair| pair[0].id != pair[1].id));
         assert_eq!(layers[1].data_type, geo::ArrayDataType::Float64);
@@ -511,6 +520,12 @@ mod tests {
     }
 
     fn write_multiband_metadata_fixture(path: &std::path::Path) -> Result<()> {
+        let driver = gdal::DriverManager::get_driver_by_name("GTiff")?;
+        let source = driver.create_with_band_type::<u8, _>(path.with_extension("tif"), 1, 1, 3)?;
+        for band in 1..=3 {
+            source.rasterband(band)?.fill(band as f64 * 10.0, None)?;
+        }
+        source.close()?;
         let bands: String = (1..=3)
             .map(|band| {
                 let data_type = if band == 2 { "Float64" } else { "Float32" };
@@ -520,7 +535,12 @@ mod tests {
                      <NoDataValue>{}</NoDataValue><Scale>{}</Scale><Offset>{}</Offset>\
                      <Metadata><MDI key=\"STATISTICS_MINIMUM\">{min}</MDI>\
                      <MDI key=\"STATISTICS_MAXIMUM\">{}</MDI><MDI key=\"STATISTICS_MEAN\">{min}</MDI>\
-                     <MDI key=\"STATISTICS_STDDEV\">1</MDI></Metadata></VRTRasterBand>",
+                     <MDI key=\"STATISTICS_STDDEV\">1</MDI></Metadata>\
+                     <SimpleSource><SourceFilename relativeToVRT=\"1\">projected-series.tif</SourceFilename>\
+                     <SourceBand>{band}</SourceBand>\
+                     <SrcRect xOff=\"0\" yOff=\"0\" xSize=\"1\" ySize=\"1\"/>\
+                     <DstRect xOff=\"0\" yOff=\"0\" xSize=\"1\" ySize=\"1\"/>\
+                     </SimpleSource></VRTRasterBand>",
                     -9999 - band,
                     band * 2,
                     band * 100,

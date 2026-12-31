@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    f32,
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
@@ -35,6 +34,8 @@ impl CogTileProvider {
         let tile_info = cog.tile_info();
         let bounds = crate::rasterprocessing::metadata_bounds_wgs84(meta.geo_reference.clone())?;
 
+        // The TIFF decoder combines statistics across samples without retaining their band indices.
+        let stats = meta.statistics.as_ref().filter(|_| tile_info.band_count == 1);
         let base_meta = LayerMetadata {
             id: unique_layer_id(),
             path: PathBuf::from(path),
@@ -53,8 +54,8 @@ impl CogTileProvider {
             supports_dpi_ratio: false,
             nodata: meta.geo_reference.nodata(),
             scale: meta.geo_reference.scale(),
-            min_value: meta.statistics.as_ref().map_or(f64::NAN, |stat| stat.minimum_value) as f32,
-            max_value: meta.statistics.as_ref().map_or(f64::NAN, |stat| stat.maximum_value) as f32,
+            min_value: stats.map_or(f32::NAN, |stat| stat.minimum_value as f32),
+            max_value: stats.map_or(f32::NAN, |stat| stat.maximum_value as f32),
             data_type: meta.data_type,
             source_format: LayerSourceType::CloudOptimizedGeoTiff,
             scheme: "xyz".into(),
@@ -81,6 +82,7 @@ impl CogTileProvider {
                 meta.band_nr = Some(index + 1);
                 meta.description = band.description.clone().unwrap_or_default();
                 meta.scale = band.scale;
+                meta.sync_band_georeference();
                 if tile_info.band_count > 1 {
                     meta.name = format!("{} Band {}", meta.name, index + 1);
                 }

@@ -85,6 +85,16 @@ pub struct LayerMetadata {
 }
 
 impl LayerMetadata {
+    pub(crate) fn sync_band_georeference(&mut self) {
+        if let Some(grid) = &mut self.geo_reference
+            && (grid.nodata() != self.nodata || grid.scale() != self.scale)
+        {
+            let grid = Arc::make_mut(grid);
+            grid.set_nodata(self.nodata);
+            grid.set_scale(self.scale);
+        }
+    }
+
     pub fn bounds(&self) -> LatLonBounds {
         let top_left = Coordinate {
             latitude: self.bounds[3],
