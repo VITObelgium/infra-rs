@@ -397,6 +397,32 @@ pub(crate) fn overview_cells<T>(overview: &TiffOverview, band: BandIndex, side: 
     Ok(cells)
 }
 
+pub(crate) fn native_tile_grid_size(overview: &TiffOverview, tile_size: u32, band_count: u32) -> Result<(usize, usize)> {
+    if tile_size == 0 || tile_size > i32::MAX as u32 || band_count == 0 {
+        return Err(Error::InvalidArgument(
+            "TIFF tile size and band count must be positive and tile size must fit in i32".into(),
+        ));
+    }
+    let rows = overview.raster_size.rows.count();
+    let cols = overview.raster_size.cols.count();
+    if rows <= 0 || cols <= 0 {
+        return Err(Error::InvalidArgument(format!("Invalid TIFF overview dimensions {cols}x{rows}")));
+    }
+    let tiles_wide = (cols as u32).div_ceil(tile_size) as usize;
+    let tiles_high = (rows as u32).div_ceil(tile_size) as usize;
+    let expected_chunks = tiles_wide
+        .checked_mul(tiles_high)
+        .and_then(|count| count.checked_mul(band_count as usize))
+        .ok_or_else(|| Error::InvalidArgument("TIFF overview chunk count overflows usize".into()))?;
+    if overview.chunk_locations.len() != expected_chunks {
+        return Err(Error::InvalidArgument(format!(
+            "Expected {expected_chunks} chunks for {tiles_wide}x{tiles_high} tiles and {band_count} bands, got {}",
+            overview.chunk_locations.len()
+        )));
+    }
+    Ok((tiles_wide, tiles_high))
+}
+
 pub fn merge_overview_into_buffer<T: ArrayNum, M: ArrayMetadata>(
     meta: &GeoTiffMetadata,
     overview: &TiffOverview,
@@ -405,7 +431,14 @@ pub fn merge_overview_into_buffer<T: ArrayNum, M: ArrayMetadata>(
     buffer: &mut [T],
     mut read_chunk_cb: impl FnMut(TiffChunkLocation) -> Result<Vec<u8>>,
 ) -> Result<M> {
-    assert!(band_index.get() <= meta.band_count as usize);
+    if band_index.get() > meta.band_count as usize {
+        return Err(Error::InvalidArgument(format!(
+            "Band index {} exceeds band count {}",
+            band_index.get(),
+            meta.band_count
+        )));
+    }
+    let (tiles_per_row, tiles_per_column) = native_tile_grid_size(overview, tile_size, meta.band_count)?;
     let scratch = tile_cells::<T>(tile_size)?;
     if buffer.len() != overview_cells::<T>(overview, band_index, tile_size, None)? {
         return Err(Error::InvalidArgument("TIFF overview buffer size mismatch".into()));
@@ -419,8 +452,6 @@ pub fn merge_overview_into_buffer<T: ArrayNum, M: ArrayMetadata>(
         cols => cols,
     };
 
-    let tiles_per_row = (raster_size.cols.count() as usize).div_ceil(tile_size as usize);
-    let tiles_per_column = (raster_size.rows.count() as usize).div_ceil(tile_size as usize);
     let tile_count = tiles_per_row * tiles_per_column;
 
     // The orderinge of the chunks does not depend on the interleave, they are always stored in row-major order

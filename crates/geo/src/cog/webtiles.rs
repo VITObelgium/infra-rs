@@ -31,6 +31,25 @@ pub enum TileSource {
     MultiBandUnaligned(Vec<(Vec<TiffChunkLocation>, CutOut)>),
 }
 
+impl TileSource {
+    fn validate_chunk_count(&self, bands: usize, actual: usize) -> Result<()> {
+        let sources = match self {
+            Self::Aligned(_) | Self::MultiBandAligned(_) => 1,
+            Self::Unaligned(sources) => sources.len(),
+            Self::MultiBandUnaligned(sources) => sources.len(),
+        };
+        let expected = sources
+            .checked_mul(bands)
+            .ok_or_else(|| Error::InvalidArgument("Tile chunk count overflows usize".into()))?;
+        if sources == 0 || actual != expected {
+            return Err(Error::InvalidArgument(format!(
+                "Expected one chunk per source and selected band ({sources} sources, {bands} bands), got {actual}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct ZoomLevelInfo {
     tile_aligned: bool, // Web tiles are aligned with COG tiles at this zoom level
@@ -70,32 +89,6 @@ fn warp_web_mercator_bounds_to_lat_lon(bounds: &GeoReference) -> LatLonBounds {
 // tiles of at least 256 pixels and underflows for 128-pixel tiles.
 fn web_tile_pixel_size(zoom_level: i32, tile_size: u32) -> f64 {
     Tile::pixel_size_at_zoom_level(zoom_level, Tile::TILE_SIZE) * f64::from(Tile::TILE_SIZE) / f64::from(tile_size)
-}
-
-fn native_tile_grid_size(overview: &TiffOverview, tile_size: u32, band_count: u32) -> Result<(usize, usize)> {
-    if tile_size == 0 || tile_size > i32::MAX as u32 || band_count == 0 {
-        return Err(Error::InvalidArgument(
-            "COG tile size and band count must be positive and tile size must fit in i32".into(),
-        ));
-    }
-    let rows = overview.raster_size.rows.count();
-    let cols = overview.raster_size.cols.count();
-    if rows <= 0 || cols <= 0 {
-        return Err(Error::InvalidArgument(format!("Invalid COG overview dimensions {cols}x{rows}")));
-    }
-    let tiles_wide = (cols as u32).div_ceil(tile_size) as usize;
-    let tiles_high = (rows as u32).div_ceil(tile_size) as usize;
-    let expected_chunks = tiles_wide
-        .checked_mul(tiles_high)
-        .and_then(|count| count.checked_mul(band_count as usize))
-        .ok_or_else(|| Error::InvalidArgument("COG overview chunk count overflows usize".into()))?;
-    if overview.chunk_locations.len() != expected_chunks {
-        return Err(Error::InvalidArgument(format!(
-            "Expected {expected_chunks} chunks for {tiles_wide}x{tiles_high} tiles and {band_count} bands, got {}",
-            overview.chunk_locations.len()
-        )));
-    }
-    Ok((tiles_wide, tiles_high))
 }
 
 impl WebTiles {
@@ -156,7 +149,7 @@ impl WebTiles {
         let offset = Point::new(cell_size.x() / 2.0, cell_size.y() / 2.0);
 
         for (level_index, overview) in meta.overviews.iter().enumerate() {
-            native_tile_grid_size(overview, tile_size, meta.band_count)?;
+            io::native_tile_grid_size(overview, tile_size, meta.band_count)?;
             let zoom_level = max_zoom - level_index as i32;
             let top_left_coordinate = crs::web_mercator_to_lat_lon(meta.geo_reference.top_left());
             let bottom_right_center_coordinate = crs::web_mercator_to_lat_lon(bottom_right - offset);
@@ -397,7 +390,7 @@ fn create_cog_tile_web_mercator_bounds(
     tile_size: u32,
     band_count: u32,
 ) -> Result<Vec<(Vec<TiffChunkLocation>, GeoReference)>> {
-    let (tiles_wide, tiles_high) = native_tile_grid_size(overview, tile_size, band_count)?;
+    let (tiles_wide, tiles_high) = io::native_tile_grid_size(overview, tile_size, band_count)?;
     let mut web_tiles = Vec::with_capacity(tiles_wide * tiles_high);
 
     let cell_size = CellSize::square(web_tile_pixel_size(zoom_level, tile_size));
@@ -641,25 +634,13 @@ impl WebTilesReader {
         }
 
         check_cancelled(cancelled)?;
+        tile_source.validate_chunk_count(1, cog_chunks.len())?;
         self.check_parse_budget(tile_source, 1, cog_chunks)?;
         let array = match tile_source {
             TileSource::Aligned(_) | TileSource::MultiBandAligned(_) => {
-                assert_eq!(
-                    cog_chunks.len(),
-                    1,
-                    "Aligned tile parsing requires exactly one selected-band chunk, got {}",
-                    cog_chunks.len()
-                );
                 crate::dispatch_datatype!(self.data_type(), T, self.parse_tile_data_as::<T>(cog_chunks[0])?)
             }
             TileSource::Unaligned(tile_sources) => {
-                assert_eq!(
-                    tile_sources.len(),
-                    cog_chunks.len(),
-                    "Unaligned tile parsing requires one chunk per tile source, expected {}, got {}",
-                    tile_sources.len(),
-                    cog_chunks.len()
-                );
                 crate::dispatch_datatype!(
                     self.data_type(),
                     T,
@@ -668,17 +649,15 @@ impl WebTilesReader {
             }
             TileSource::MultiBandUnaligned(band_tile_sources) => {
                 let band_index = band.get() - 1;
-                assert_eq!(
-                    band_tile_sources.len(),
-                    cog_chunks.len(),
-                    "Unaligned multiband tile parsing requires one selected-band chunk per tile source, expected {}, got {}",
-                    band_tile_sources.len(),
-                    cog_chunks.len()
-                );
                 let band_cog_chunks = band_tile_sources
                     .iter()
-                    .map(|(locations, cutout)| (locations[band_index], cutout.clone()))
-                    .collect::<Vec<_>>();
+                    .map(|(locations, cutout)| {
+                        let location = locations
+                            .get(band_index)
+                            .ok_or_else(|| Error::InvalidArgument(format!("Missing chunk location for band {}", band.get())))?;
+                        Ok((*location, cutout.clone()))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 crate::dispatch_datatype!(
                     self.data_type(),
                     T,
@@ -748,19 +727,8 @@ impl WebTilesReader {
         let band_range = self.normalize_band_range(band_range)?;
         let band_start = band_range.start;
         let requested_band_count = band_range.len();
+        tile_source.validate_chunk_count(requested_band_count, cog_chunks.len())?;
         self.check_parse_budget(tile_source, requested_band_count, cog_chunks)?;
-        let chunks_valid = match tile_source {
-            TileSource::MultiBandAligned(_) => cog_chunks.len() == requested_band_count,
-            TileSource::MultiBandUnaligned(band_tile_sources) => cog_chunks.len() >= band_tile_sources.len() * requested_band_count,
-            _ => unreachable!("non-multiband tile sources are rejected above"),
-        };
-        assert!(
-            chunks_valid,
-            "Invalid multiband tile parse precondition: band_range={:?}, band_count={}, chunk_count={}",
-            band_range,
-            self.cog_meta.band_count,
-            cog_chunks.len()
-        );
 
         match tile_source {
             TileSource::MultiBandAligned(_) => band_range
@@ -1009,6 +977,67 @@ mod mapping_tests {
             reader.parse_multi_band_tile_data(0..2, &source, &[&[1], &[2]]),
             Err(Error::InvalidArgument(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn parsers_require_exact_chunk_counts_including_sparse_entries() -> Result<()> {
+        let reader = WebTilesReader::new(mapping_metadata(128, 3, false)?)?;
+        let sparse = TiffChunkLocation { offset: 0, size: 0 };
+        let chunks: [&[u8]; 5] = [&[]; 5];
+        for (source, count) in [
+            (TileSource::Aligned(sparse), 1),
+            (TileSource::Unaligned(vec![(sparse, CutOut::default()); 2]), 2),
+            (TileSource::MultiBandAligned(vec![sparse; 3]), 1),
+            (TileSource::MultiBandUnaligned(vec![(vec![sparse; 3], CutOut::default()); 2]), 2),
+        ] {
+            for len in [0, count - 1, count + 1] {
+                assert!(matches!(
+                    reader.parse_tile_data(&source, FIRST_BAND, &chunks[..len]),
+                    Err(Error::InvalidArgument(_))
+                ));
+            }
+            reader.parse_tile_data(&source, FIRST_BAND, &chunks[..count])?;
+            if matches!(source, TileSource::MultiBandAligned(_) | TileSource::MultiBandUnaligned(_)) {
+                let expected = 2 * count;
+                for len in [0, expected - 1, expected + 1] {
+                    assert!(matches!(
+                        reader.parse_multi_band_tile_data(2..=3, &source, &chunks[..len]),
+                        Err(Error::InvalidArgument(_))
+                    ));
+                }
+                assert_eq!(reader.parse_multi_band_tile_data(2..=3, &source, &chunks[..expected])?.len(), 2);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unaligned_parser_rejects_missing_band_location() -> Result<()> {
+        let reader = WebTilesReader::new(mapping_metadata(128, 2, true)?)?;
+        let source = TileSource::MultiBandUnaligned(vec![(vec![], CutOut::default())]);
+        assert!(matches!(
+            reader.parse_tile_data(&source, FIRST_BAND, &[&[]]),
+            Err(Error::InvalidArgument(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn overview_requires_all_band_locations_before_reading() -> Result<()> {
+        let reader = WebTilesReader::new(mapping_metadata(128, 2, false)?)?;
+        let mut overview = reader.cog_metadata().overviews[0].clone();
+        let sparse = TiffChunkLocation { offset: 0, size: 0 };
+        for count in [0, 1, 3] {
+            overview.chunk_locations.resize(count, sparse);
+            assert!(matches!(
+                reader.read_overview(&overview, FIRST_BAND, |_| panic!("unexpected read")),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+        overview.chunk_locations = vec![sparse; 2];
+        let data = reader.read_overview_as::<u8>(&overview, FIRST_BAND, |_| panic!("unexpected read"))?;
+        assert!(data.as_slice().iter().all(|&value| value == 255));
         Ok(())
     }
 
