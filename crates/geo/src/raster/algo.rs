@@ -32,7 +32,7 @@ use crate::Array;
 pub mod gdal {
     pub use super::{
         gdaltranslate::translate, gdaltranslate::translate_file, gdalwarp::GdalWarpOptions, gdalwarp::warp, gdalwarp::warp_cli,
-        gdalwarp::warp_georeference, gdalwarp::warp_to_disk_cli,
+        gdalwarp::warp_to_disk_cli, warp::warp_georeference,
     };
 }
 
@@ -40,23 +40,13 @@ pub mod gdal {
 pub use {rasterdiff::raster_files_diff, rasterdiff::raster_files_intersection_diff};
 
 #[cfg(any(feature = "proj", feature = "proj4rs"))]
-pub use warp::{NumThreads, TargetPixelAlignment, TargetSrs, WarpOptions, WarpTargetSize, warp, warp_options_to_gdalwarp_cli_args};
+pub use warp::{
+    NumThreads, TargetPixelAlignment, TargetSrs, WarpOptions, WarpTargetSize, warp, warp_georeference, warp_options_to_gdalwarp_cli_args,
+};
 
 pub use {
     clusterid::cluster_id, clusterid::cluster_id_with_obstacles, clusterid::fuzzy_cluster_id, clusterid::fuzzy_cluster_id_with_obstacles,
 };
-
-#[cfg(any(feature = "proj", feature = "proj4rs"))]
-pub fn warp_georeference(georef: &crate::GeoReference, opts: &WarpOptions) -> crate::Result<crate::GeoReference> {
-    #[cfg(feature = "gdal")]
-    return gdal::warp_georeference(georef, opts);
-
-    #[cfg(all(not(feature = "gdal"), feature = "proj4rs"))]
-    return warp::warp_georeference(georef, opts);
-
-    #[cfg(not(any(feature = "gdal", feature = "proj4rs")))]
-    panic!("No reprojection backend enabled. Enable either 'gdal' or 'proj4rs' feature.");
-}
 
 pub use conversion::replace_value;
 

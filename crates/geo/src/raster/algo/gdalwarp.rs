@@ -265,13 +265,7 @@ impl Drop for ImageTransformer {
     }
 }
 
-pub fn warp_georeference(georef: &GeoReference, opts: &WarpOptions) -> Result<GeoReference> {
-    if georef.projection().is_empty() {
-        return Err(Error::InvalidArgument(
-            "Cannot warp metadata without projection information".to_string(),
-        ));
-    }
-
+pub(super) fn suggested_output(georef: &GeoReference, opts: &WarpOptions) -> Result<GeoReference> {
     let target_projection = match &opts.target_srs {
         TargetSrs::Epsg(epsg) => SpatialReference::from_epsg(*epsg)?.to_wkt()?,
         TargetSrs::Proj4(proj4) => proj4.clone(),
@@ -388,10 +382,10 @@ mod tests {
         // Avoid emitting a warning for every sampled point. GDAL's handler
         // stack is thread-local and the callback has static lifetime.
         unsafe { gdal_sys::CPLPushErrorHandler(Some(gdal_sys::CPLQuietErrorHandler)) };
-        let failed = warp_georeference(&grid(120.), &opts);
+        let failed = suggested_output(&grid(120.), &opts);
         unsafe { gdal_sys::CPLPopErrorHandler() };
         assert!(failed.is_err());
-        assert!(!warp_georeference(&grid(50.), &opts)?.raster_size().is_empty());
+        assert!(!suggested_output(&grid(50.), &opts)?.raster_size().is_empty());
         Ok(())
     }
 }

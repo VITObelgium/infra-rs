@@ -5,7 +5,9 @@ use crate::{
     raster::DenseRaster, srs::CoordinateTransformer,
 };
 
+#[cfg(not(feature = "gdal"))]
 const DEFAULT_EDGE_SAMPLE_COUNT: usize = 25;
+#[cfg(not(feature = "gdal"))]
 const MIN_EDGE_POINTS: usize = 2;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -148,6 +150,7 @@ pub fn warp_options_to_gdalwarp_cli_args(opts: &WarpOptions) -> Vec<String> {
 /// points along the edges and finding the bounding box of all transformed points. This is more
 /// accurate than just transforming the four corners, especially when the transformation involves
 /// significant curvature or distortion.
+#[cfg(not(feature = "gdal"))]
 fn warp_bounding_box_with_edge_sampling(bbox: &Rect<f64>, coord_trans: &CoordinateTransformer, edge_points: usize) -> Result<Rect<f64>> {
     // Helper function to calculate normalized parameter with clamping
     let calculate_t = |i: usize, points_per_edge: usize| -> f64 {
@@ -203,63 +206,63 @@ fn warp_bounding_box_with_edge_sampling(bbox: &Rect<f64>, coord_trans: &Coordina
     Ok(Rect::from_nw_se(top_left, bottom_right))
 }
 
-pub fn warp_georeference(georef: &GeoReference, opts: &WarpOptions) -> Result<GeoReference> {
+#[cfg(feature = "gdal")]
+use super::gdalwarp::suggested_output;
+
+#[cfg(not(feature = "gdal"))]
+fn suggested_output(georef: &GeoReference, opts: &WarpOptions) -> Result<GeoReference> {
     let source_epsg = georef
         .epsg()
         .ok_or_else(|| Error::InvalidArgument("Source georef has no EPSG code".to_string()))?;
+    let coord_trans = CoordinateTransformer::new(&source_epsg.to_string(), &opts.target_srs.to_string())?;
+    warp_georef_with_edge_points(georef, &coord_trans, DEFAULT_EDGE_SAMPLE_COUNT)
+}
 
-    let target_georef = || -> Result<GeoReference> {
-        let coord_trans = CoordinateTransformer::new(&source_epsg.to_string(), &opts.target_srs.to_string())?;
-        warp_georef_with_edge_points(georef, &coord_trans, DEFAULT_EDGE_SAMPLE_COUNT)
-    };
+/// Plan the same target grid used by `warp`, retaining the encoding of raw samples.
+pub fn warp_georeference(georef: &GeoReference, opts: &WarpOptions) -> Result<GeoReference> {
+    if georef.projection().is_empty() {
+        return Err(Error::InvalidArgument(
+            "Cannot warp metadata without projection information".to_string(),
+        ));
+    }
 
-    match opts.target_size {
-        WarpTargetSize::Source => target_georef(),
-        WarpTargetSize::Sized(raster_size) => {
-            let bbox = target_georef()?.bounding_box();
-
-            // Calculate pixel size to fit exact requested dimensions
-            let pixel_width = bbox.width() / raster_size.cols.count() as f64;
-            let pixel_height = bbox.height() / raster_size.rows.count() as f64;
-            let cell_size = CellSize::new(pixel_width, -pixel_height);
-
-            Ok(GeoReference::with_bottom_left_origin(
+    let mut target = match opts.target_size {
+        WarpTargetSize::Exact(transform, size) => {
+            return Ok(GeoReference::new(
                 opts.target_srs.to_string(),
-                raster_size,
-                bbox.bottom_left(),
-                cell_size,
+                size,
+                transform,
                 georef.nodata(),
-            ))
+                georef.scale(),
+            ));
+        }
+        WarpTargetSize::Source => suggested_output(georef, opts)?,
+        WarpTargetSize::Sized(size) => {
+            let mut grid = suggested_output(georef, opts)?;
+            let bbox = grid.bounding_box();
+            let cell_size = CellSize::new(bbox.width() / size.cols.count() as f64, -bbox.height() / size.rows.count() as f64);
+            grid.set_extent(bbox.bottom_left(), size, cell_size);
+            grid
         }
         WarpTargetSize::CellSize(cell_size, alignment) => {
-            let bbox = match alignment {
-                TargetPixelAlignment::Yes => calculate_target_aligned_bounds(&target_georef()?.bounding_box(), cell_size),
-                TargetPixelAlignment::No => target_georef()?.bounding_box(),
-            };
-
-            let raster_size = RasterSize::with_rows_cols(
+            let mut grid = suggested_output(georef, opts)?;
+            let mut bbox = grid.bounding_box();
+            if alignment == TargetPixelAlignment::Yes {
+                bbox = calculate_target_aligned_bounds(&bbox, cell_size);
+            }
+            let size = RasterSize::with_rows_cols(
                 Rows((bbox.height() / cell_size.y().abs()).round() as i32),
                 Columns((bbox.width() / cell_size.x()).round() as i32),
             );
-
-            Ok(GeoReference::with_bottom_left_origin(
-                opts.target_srs.to_string(),
-                raster_size,
-                bbox.bottom_left(),
-                cell_size,
-                georef.nodata(),
-            ))
+            grid.set_extent(bbox.bottom_left(), size, cell_size);
+            grid
         }
-        WarpTargetSize::Exact(geotrans, raster_size) => Ok(GeoReference::new(
-            opts.target_srs.to_string(),
-            raster_size,
-            geotrans,
-            georef.nodata(),
-            None,
-        )),
-    }
+    };
+    target.set_scale(georef.scale());
+    Ok(target)
 }
 
+#[cfg(not(feature = "gdal"))]
 fn warp_georef_with_edge_points(georef: &GeoReference, coord_trans: &CoordinateTransformer, edge_points: usize) -> Result<GeoReference> {
     let src_bbox = georef.bounding_box();
 
@@ -286,6 +289,7 @@ fn warp_georef_with_edge_points(georef: &GeoReference, coord_trans: &CoordinateT
     ))
 }
 
+#[cfg(not(feature = "gdal"))]
 fn calculate_optimal_resolution(georef: &GeoReference, coord_trans: &CoordinateTransformer) -> Result<f64> {
     let src_bbox = georef.bounding_box();
     let src_cell_size = georef.cell_size().x();
@@ -303,15 +307,17 @@ fn calculate_optimal_resolution(georef: &GeoReference, coord_trans: &CoordinateT
 }
 
 fn calculate_target_aligned_bounds(bbox: &Rect<f64>, cell_size: CellSize) -> Rect<f64> {
-    // Align to pixel grid
-    // This means xmin/resx, ymin/resy, xmax/resx, ymax/resy should all be integers
-    // The aligned extent should include the minimum (original) extent
-
-    let min_x = (bbox.top_left().x() / cell_size.x()).floor() * cell_size.x();
-    let max_x = (bbox.bottom_right().x() / cell_size.x()).ceil() * cell_size.x();
-
-    let max_y = (bbox.top_left().y() / cell_size.y().abs()).floor() * cell_size.y().abs();
-    let min_y = (bbox.bottom_right().y() / cell_size.y().abs()).floor() * cell_size.y().abs();
+    // A projection round trip can put an aligned edge just below an integer pixel.
+    let snap = |pixel: f64| {
+        let nearest = pixel.round();
+        if (pixel - nearest).abs() < 1e-9 { nearest } else { pixel }
+    };
+    let dx = cell_size.x();
+    let dy = cell_size.y().abs();
+    let min_x = snap(bbox.top_left().x() / dx).floor() * dx;
+    let max_x = snap(bbox.bottom_right().x() / dx).ceil() * dx;
+    let max_y = snap(bbox.top_left().y() / dy).floor() * dy;
+    let min_y = snap(bbox.bottom_right().y() / dy).floor() * dy;
 
     Rect::from_nw_se(Point::new(min_x, max_y), Point::new(max_x, min_y))
 }
@@ -703,6 +709,49 @@ mod tests {
         assert_relative_eq!(gdal_bbox.height(), bbox.height(), epsilon = 1e-4);
         assert_relative_eq!(gdal_bbox, bbox, epsilon = 1e-4); // No shifts are allowed because of TAP
 
+        Ok(())
+    }
+
+    #[test]
+    fn warp_preserves_explicit_grids_and_raw_scale() -> Result<()> {
+        use crate::{RasterScale, raster::algo};
+
+        let scale = Some(RasterScale { scale: 0.25, offset: -10. });
+        let source = GeoReference::new(
+            "EPSG:3857",
+            RasterSize::square(22),
+            [0., 1., 0., 22., 0., -1.].into(),
+            Some(255.),
+            scale,
+        );
+        let src = DenseRaster::<u8>::filled_with(Some(42), source);
+        let size = RasterSize::with_rows_cols(Rows(7), Columns(11));
+        let exact = [1., 1.5, 0., 20., 0., -2.].into();
+        for (target_size, expected_size, transform) in [
+            (WarpTargetSize::Exact(exact, size), size, exact),
+            (WarpTargetSize::Sized(size), size, [0., 2., 0., 22., 0., -22. / 7.].into()),
+            (
+                WarpTargetSize::CellSize(CellSize::square(2.), TargetPixelAlignment::Yes),
+                RasterSize::square(11),
+                [0., 2., 0., 22., 0., -2.].into(),
+            ),
+            (WarpTargetSize::Source, RasterSize::square(22), src.metadata().geo_transform()),
+        ] {
+            let opts = WarpOptions {
+                target_size,
+                error_threshold: 0.,
+                ..Default::default()
+            };
+            let planned = algo::warp_georeference(src.metadata(), &opts)?;
+            let warped = algo::warp(&src, &opts)?;
+            for grid in [&planned, warped.metadata()] {
+                assert_eq!(grid.raster_size(), expected_size);
+                assert_relative_eq!(grid.geo_transform(), transform, epsilon = 1e-8);
+                assert_eq!(grid.scale(), scale);
+                assert_eq!(grid.nodata(), Some(255.));
+            }
+            assert!(warped.as_slice().iter().all(|v| *v == 42));
+        }
         Ok(())
     }
 }
