@@ -1,5 +1,5 @@
 use crate::{
-    Array, ArrayMetadata, Nodata, RasterSize,
+    Array, ArrayMetadata, Cell, Nodata, RasterSize,
     array::{Columns, Rows},
 };
 use inf::allocate::{self};
@@ -14,8 +14,11 @@ where
     // Find the first row from top that contains data
     let top_row = (0..rows).find(|&row| ras.row_slice(row).iter().any(|val| !val.is_nodata()));
     let Some(top_row) = top_row else {
-        // Not a single row contained data
-        return RasterType::empty();
+        let meta = ras
+            .metadata()
+            .geo_reference()
+            .into_window(Cell::from_row_col(0, 0), RasterSize::with_rows_cols(Rows(0), Columns(0)));
+        return RasterType::zeros(RasterType::Metadata::with_geo_reference(meta));
     };
 
     // Find the last row from bottom that contains data
@@ -42,7 +45,11 @@ where
         return ras;
     }
 
-    let cropped_meta = RasterType::Metadata::sized_with_nodata(new_size, ras.metadata().nodata());
+    let window = ras
+        .metadata()
+        .geo_reference()
+        .into_window(Cell::from_row_col(top_row, left_col), new_size);
+    let cropped_meta = RasterType::Metadata::with_geo_reference(window);
     let mut cropped_data = allocate::aligned_vec_with_capacity((new_rows * new_cols) as usize);
 
     // TODO  optimize with a single copy per row
@@ -252,4 +259,49 @@ mod tests {
 
     #[instantiate_tests(<DenseArray<f64>>)]
     mod denserasterf64 {}
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+    use crate::{
+        DenseArray, GeoReference, RasterMetadata, RasterScale,
+        testutils::{NOD, create_vec},
+    };
+
+    #[test]
+    fn crop_preserves_cell_centers_and_band_metadata() {
+        let size = RasterSize::with_rows_cols(Rows(4), Columns(5));
+        let scale = Some(RasterScale { scale: 0.25, offset: -3.0 });
+        for transform in [[100., 2., 0., 200., 0., -3.], [100., 2., -1., 200., 1., -3.]] {
+            let source = GeoReference::new("EPSG:3857", size, transform.into(), Some(NOD), scale);
+            let mut raster = DenseArray::<u8, _>::filled_with_nodata(source.clone());
+            raster[Cell::from_row_col(1, 2)] = 1;
+            raster[Cell::from_row_col(2, 3)] = 2;
+            let result = crop(raster);
+            let meta = result.metadata();
+            assert_eq!(meta.size(), RasterSize::with_rows_cols(Rows(2), Columns(2)));
+            assert_eq!(meta.projection(), source.projection());
+            assert_eq!(meta.scale(), scale);
+            assert_eq!(meta.nodata(), Some(NOD));
+            for row in 0..2 {
+                for col in 0..2 {
+                    assert_eq!(
+                        meta.cell_center(Cell::from_row_col(row, col)),
+                        source.cell_center(Cell::from_row_col(row + 1, col + 2))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crop_preserves_scale_without_georeferencing() {
+        let meta = RasterMetadata::sized_with_nodata(RasterSize::with_rows_cols(Rows(1), Columns(2)), Some(NOD))
+            .with_scale(RasterScale { scale: 2., offset: 1. });
+        for value in [NOD, 1.] {
+            let result = crop(DenseArray::<u8>::new(meta, create_vec(&[NOD, value])).unwrap());
+            assert_eq!(result.metadata().scale, meta.scale);
+        }
+    }
 }

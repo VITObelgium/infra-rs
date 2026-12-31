@@ -269,6 +269,13 @@ impl GeoReference {
         self.size.cols = cols;
     }
 
+    pub(crate) fn into_window(mut self, top_left: Cell, size: RasterSize) -> Self {
+        let origin = self.coordinate_for_cell(top_left);
+        self.geo_transform.set_top_left(origin);
+        self.size = size;
+        self
+    }
+
     pub fn coordinate_for_cell(&self, cell: Cell) -> Point<f64> {
         self.coordinate_for_cell_fraction(cell.col as f64, cell.row as f64)
     }
