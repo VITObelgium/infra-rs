@@ -287,6 +287,22 @@ impl CoordinateTransformer {
         Ok(())
     }
 
+    // Geographic raster grids store degrees, while proj4rs operates on radians.
+    pub(crate) fn transform_grid_points(&self, points: &mut [Point]) -> Result<()> {
+        if self.source.is_geographic() {
+            for point in points.iter_mut() {
+                *point = point.to_radians();
+            }
+        }
+        self.transform_points_in_place(points)?;
+        if self.target.is_geographic() {
+            for point in points {
+                *point = point.to_degrees();
+            }
+        }
+        Ok(())
+    }
+
     pub fn transform_coordinate(&self, coord: Coordinate) -> Result<Coordinate> {
         let point: Point = coord.into();
         Ok(Coordinate::from(self.transform_point(point.to_radians())?))

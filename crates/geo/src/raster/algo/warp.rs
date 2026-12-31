@@ -1,7 +1,7 @@
 use std::ops::RangeInclusive;
 
 use crate::{
-    Array, ArrayNum, Cell, CellSize, Columns, Error, GeoReference, GeoTransform, Point, RasterSize, Rect, Result, Rows, crs, point,
+    Array, ArrayNum, Cell, CellSize, Columns, Error, GeoReference, GeoTransform, Point, RasterSize, Rect, Result, Rows, crs,
     raster::DenseRaster, srs::CoordinateTransformer,
 };
 
@@ -55,7 +55,7 @@ impl std::fmt::Display for TargetSrs {
 pub struct WarpOptions {
     /// The strategy to use to determine the warp target output size (default = `WarpTargetSize::Source`)
     pub target_size: WarpTargetSize,
-    /// Linear interpolation threshold in pixels, if the linear interpolation method for cells is bigger than this threshold exact calculations will be used (default = 0.125)
+    /// Maximum interpolation error in source pixels (default 0.125). Zero selects exact transformations.
     pub error_threshold: f64,
     /// Configure how many threads to use for the warp operation
     pub num_threads: NumThreads,
@@ -291,13 +291,13 @@ fn calculate_optimal_resolution(georef: &GeoReference, coord_trans: &CoordinateT
     let src_cell_size = georef.cell_size().x();
 
     // calculate the covered pixels of the diagonal of the source bounding box
-    let src_diagonal = point::euclidenan_distance(src_bbox.top_left(), src_bbox.bottom_right());
+    let src_diagonal = crate::point::euclidenan_distance(src_bbox.top_left(), src_bbox.bottom_right());
     let src_diagonal_pixels = src_diagonal / src_cell_size;
 
     // Calculate the diagonal distance in the destination coordinate system to cover the same amount of pixels
     let dst_tl = coord_trans.transform_point(src_bbox.top_left())?;
     let dst_br = coord_trans.transform_point(src_bbox.bottom_right())?;
-    let dst_diagonal = point::euclidenan_distance(dst_tl, dst_br);
+    let dst_diagonal = crate::point::euclidenan_distance(dst_tl, dst_br);
 
     Ok(dst_diagonal / src_diagonal_pixels)
 }
@@ -373,6 +373,33 @@ fn warp_exact<T: ArrayNum>(
     Ok(())
 }
 
+struct Interpolation {
+    inverse: GeoTransform,
+    threshold: f64,
+}
+
+impl Interpolation {
+    fn new(grid: GeoTransform, threshold: f64) -> Result<Self> {
+        let mut inverse = grid.invert()?;
+        // Residuals are vectors, so only the linear part of the inverse applies.
+        inverse.set_top_left(Point::new(0., 0.));
+        Ok(Self { inverse, threshold })
+    }
+
+    fn accepts(&self, [first, sample, last]: &[Point; 3], offset: usize, span: usize) -> bool {
+        let estimate = linear_interpolate(*first, *last, offset as f64 / span as f64);
+        let delta = self.inverse.apply(sample.x() - estimate.x(), sample.y() - estimate.y());
+        delta.x().hypot(delta.y()) < self.threshold
+    }
+}
+
+fn transform_grid_points(transform: &CoordinateTransformer, points: &mut [Point]) -> Result<()> {
+    #[cfg(feature = "proj4rs")]
+    return transform.transform_grid_points(points);
+    #[cfg(not(feature = "proj4rs"))]
+    transform.transform_points_in_place(points)
+}
+
 /// Optimized warp function using error threshold strategy for row based linear interpolation
 fn warp_with_interpolation<T: ArrayNum>(
     src: &DenseRaster<T>,
@@ -394,7 +421,7 @@ fn warp_with_interpolation<T: ArrayNum>(
         ]);
     }
 
-    coord_trans.transform_points_in_place(&mut sample_points)?;
+    transform_grid_points(coord_trans, &mut sample_points)?;
 
     // chunks of the first middle and last points of each row
     let (row_points_chunks, []) = sample_points.as_chunks::<3>() else {
@@ -402,7 +429,7 @@ fn warp_with_interpolation<T: ArrayNum>(
     };
 
     let cols = dst.size().cols.count() as usize;
-    let error_threshold = opts.error_threshold * target_georef.cell_size().x();
+    let interpolation = Interpolation::new(src.metadata().geo_transform(), opts.error_threshold)?;
     #[cfg(all(feature = "rayon", feature = "proj4rs"))]
     if let Some(pool) = warp_thread_pool(opts.num_threads)? {
         use rayon::prelude::*;
@@ -412,13 +439,13 @@ fn warp_with_interpolation<T: ArrayNum>(
                 .zip(row_points_chunks)
                 .enumerate()
                 .try_for_each(|(row, (row_slice, row_points))| {
-                    process_row_with_interpolation(row_slice, row_points, row, &target_georef, coord_trans, src, error_threshold, cols)
+                    process_row_with_interpolation(row_slice, row_points, row, &target_georef, coord_trans, src, &interpolation)
                 })
         });
     }
 
     for (row, (row_slice, row_points)) in dst.as_mut_slice().chunks_mut(cols).zip(row_points_chunks).enumerate() {
-        process_row_with_interpolation(row_slice, row_points, row, &target_georef, coord_trans, src, error_threshold, cols)?;
+        process_row_with_interpolation(row_slice, row_points, row, &target_georef, coord_trans, src, &interpolation)?;
     }
     Ok(())
 }
@@ -437,7 +464,7 @@ fn transform_row_exact<T: ArrayNum>(
 
     points.clear();
     points.extend((0..num_columns).map(|col| target_georef.cell_center(Cell::from_row_col(row, col))));
-    coord_trans.transform_points_in_place(points)?;
+    transform_grid_points(coord_trans, points)?;
 
     for (col, point) in points.iter().enumerate() {
         let src_cell = source_georef.point_to_cell(*point);
@@ -461,9 +488,9 @@ fn process_row_with_interpolation<T: ArrayNum>(
     target_georef: &GeoReference,
     coord_trans: &CoordinateTransformer,
     src: &DenseRaster<T>,
-    error_threshold: f64,
-    cols: usize,
+    interpolation: &Interpolation,
 ) -> Result<()> {
+    let cols = row_slice.len();
     if cols <= 2 {
         // For very narrow rows, fall back to exact transformation
         let mut points = Vec::with_capacity(cols);
@@ -471,20 +498,11 @@ fn process_row_with_interpolation<T: ArrayNum>(
         return Ok(());
     }
 
-    let first_transformed = row_points[0];
-    let middle_transformed = row_points[1];
-    let last_transformed = row_points[2];
-
-    // Check if linear interpolation is accurate enough for middle pixel
-    let interpolated_middle = linear_interpolate(first_transformed, last_transformed, 0.5);
-    let error = point::euclidenan_distance(middle_transformed, interpolated_middle);
-
-    if error < error_threshold {
-        // Use linear interpolation for the entire row
-        interpolate_row(row_slice, first_transformed, last_transformed, src);
+    if interpolation.accepts(row_points, cols / 2, cols - 1) {
+        interpolate_row(row_slice, row_points[0], row_points[2], src);
     } else {
         // Use recursive subdivision or fall back to exact transformation
-        subdivide_and_transform_row(row_slice, target_georef, row as i32, coord_trans, src, error_threshold)?;
+        subdivide_and_transform_row(row_slice, target_georef, row as i32, coord_trans, src, interpolation)?;
     }
 
     Ok(())
@@ -513,12 +531,12 @@ fn subdivide_and_transform_row<T: ArrayNum>(
     row: i32,
     coord_trans: &CoordinateTransformer,
     src: &DenseRaster<T>,
-    error_threshold: f64,
+    interpolation: &Interpolation,
 ) -> Result<()> {
     let start_col = 0;
     let end_col = result.len() as i32 - 1;
 
-    subdivide_segment(result, result_georef, row, start_col..=end_col, coord_trans, src, error_threshold)
+    subdivide_segment(result, result_georef, row, start_col..=end_col, coord_trans, src, interpolation)
 }
 
 /// Recursively subdivide a segment of a row
@@ -529,7 +547,7 @@ fn subdivide_segment<T: ArrayNum>(
     columns: RangeInclusive<i32>,
     coord_trans: &CoordinateTransformer,
     src: &DenseRaster<T>,
-    error_threshold: f64,
+    interpolation: &Interpolation,
 ) -> Result<()> {
     let start_col = *columns.start();
     let middle_col = (columns.start() + columns.end()) / 2;
@@ -544,8 +562,8 @@ fn subdivide_segment<T: ArrayNum>(
         // Transform remaining pixels exactly
         for (i, col) in columns.enumerate() {
             let cell = Cell::from_row_col(row, col);
-            let pixel = result_georef.cell_center(cell);
-            let transformed = coord_trans.transform_point(pixel)?;
+            let mut transformed = result_georef.cell_center(cell);
+            transform_grid_points(coord_trans, std::slice::from_mut(&mut transformed))?;
             let src_cell = source_georef.point_to_cell(transformed);
             if source_georef.is_cell_on_map(src_cell) {
                 result[i] = src.cell_value(src_cell).unwrap_or(T::NODATA);
@@ -561,32 +579,10 @@ fn subdivide_segment<T: ArrayNum>(
         result_georef.cell_center(Cell::from_row_col(row, end_col)),
     ];
 
-    coord_trans.transform_points_in_place(&mut points)?;
+    transform_grid_points(coord_trans, &mut points)?;
 
-    let start_pixel = points[0];
-    let middle_pixel = points[1];
-    let end_pixel = points[2];
-
-    // Check interpolation error
-    let t = (middle_col - start_col) as f64 / (end_col - start_col) as f64;
-    let interpolated_middle = linear_interpolate(start_pixel, end_pixel, t);
-    let error = point::euclidenan_distance(middle_pixel, interpolated_middle);
-
-    if error < error_threshold {
-        // Use linear interpolation for this segment
-        for (i, col) in columns.enumerate() {
-            let t = if end_col == start_col {
-                0.0
-            } else {
-                (col - start_col) as f64 / (end_col - start_col) as f64
-            };
-
-            let interpolated_point = linear_interpolate(start_pixel, end_pixel, t);
-            let src_cell = source_georef.point_to_cell(interpolated_point);
-            if source_georef.is_cell_on_map(src_cell) {
-                result[i] = src.cell_value(src_cell).unwrap_or(T::NODATA);
-            }
-        }
+    if interpolation.accepts(&points, (middle_col - start_col) as usize, column_count - 1) {
+        interpolate_row(result, points[0], points[2], src);
     } else {
         // Recursively subdivide
         let first_half_split_pos = (middle_col - start_col) as usize + 1;
@@ -597,7 +593,7 @@ fn subdivide_segment<T: ArrayNum>(
             start_col..=middle_col,
             coord_trans,
             src,
-            error_threshold,
+            interpolation,
         )?;
         subdivide_segment(
             &mut result[first_half_split_pos..],
@@ -606,7 +602,7 @@ fn subdivide_segment<T: ArrayNum>(
             middle_col + 1..=end_col,
             coord_trans,
             src,
-            error_threshold,
+            interpolation,
         )?;
     }
 
@@ -619,6 +615,19 @@ mod tests {
 
     use super::*;
     use crate::testutils;
+
+    #[test]
+    fn interpolation_uses_actual_sample_position_and_inverse_grid() -> Result<()> {
+        let grid = GeoTransform::new([100., 10., 2., 200., 1., -1.]);
+        let interpolation = Interpolation::new(grid, 0.125)?;
+        let mut points = [grid.apply(0., 0.), grid.apply(4., 0.), grid.apply(7., 0.)];
+        assert!(interpolation.accepts(&points, 4, 7));
+        points[1] = grid.apply(4.1, 0.);
+        assert!(interpolation.accepts(&points, 4, 7));
+        points[1] = grid.apply(4., 0.2);
+        assert!(!interpolation.accepts(&points, 4, 7));
+        Ok(())
+    }
 
     #[test]
     fn warp_georef() -> Result<()> {
