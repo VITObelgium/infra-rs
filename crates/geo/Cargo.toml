@@ -39,6 +39,11 @@ name = "rasterops"
 harness = false
 name = "simd"
 
+[[bench]]
+harness = false
+name = "cog_open"
+required-features = ["raster-io-geotiff"]
+
 [dependencies]
 approx = "0.7"
 arrow = { version = "60", optional = true }

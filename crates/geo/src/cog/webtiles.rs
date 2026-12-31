@@ -2,7 +2,7 @@ use crate::{
     AnyDenseArray, Array as _, ArrayDataType, ArrayInterop, ArrayMetadata as _, ArrayNum, Cell, CellSize, Columns, DenseArray, Error,
     GeoReference, GeoTransform, Point, RasterMetadata, Result, Rows, ZoomLevelStrategy,
     geotiff::{
-        self, BandIndex, BandMetadata, GeoTiffMetadata, TiffChunkLocation, TiffOverview, TiffStats, io,
+        BandIndex, BandMetadata, GeoTiffMetadata, TiffChunkLocation, TiffOverview, TiffStats, io,
         tileio::{self},
         utils,
     },
@@ -156,7 +156,7 @@ impl WebTiles {
         let offset = Point::new(cell_size.x() / 2.0, cell_size.y() / 2.0);
 
         for (level_index, overview) in meta.overviews.iter().enumerate() {
-            native_tile_grid_size(overview, tile_size, meta.band_count)?;
+            let (tiles_wide, tiles_high) = native_tile_grid_size(overview, tile_size, meta.band_count)?;
             let zoom_level = max_zoom - level_index as i32;
             let top_left_coordinate = crs::web_mercator_to_lat_lon(meta.geo_reference.top_left());
             let bottom_right_center_coordinate = crs::web_mercator_to_lat_lon(bottom_right - offset);
@@ -202,11 +202,8 @@ impl WebTiles {
                     Option::<f64>::None,
                 );
 
-                let tiles = generate_tiles_for_extent_unaligned(&meta.geo_reference, zoom_level);
-                let cog_tile_bounds =
-                    create_cog_tile_web_mercator_bounds(overview, &overview_geo_ref, zoom_level, tile_size, meta.band_count)?;
-                for tile in &tiles {
-                    let mut tile_sources = Vec::new();
+                let chunks_per_band = tiles_wide * tiles_high;
+                for tile in generate_tiles_for_extent_unaligned(&meta.geo_reference, zoom_level) {
                     let web_tile_georef = GeoReference::with_bottom_left_origin(
                         "EPSG:3857",
                         RasterSize::square(tile_size as i32),
@@ -214,26 +211,23 @@ impl WebTiles {
                         overview_cell_size,
                         Some(f64::NAN),
                     );
-
-                    for (cog_tiles, bounds) in &cog_tile_bounds {
-                        if web_tile_georef.intersects(bounds)?
-                            && let Ok(cutout) = intersect_georeference(bounds, &web_tile_georef)
-                        {
-                            tile_sources.push((cog_tiles.clone(), cutout));
-                        }
-                    }
-
-                    if !tile_sources.is_empty() {
-                        if meta.band_count == 1 {
-                            let tile_sources = tile_sources.into_iter().map(|(ts, cutout)| (ts[0], cutout)).collect();
-                            zoom_levels[tile.z as usize]
-                                .tiles
-                                .insert(*tile, TileSource::Unaligned(tile_sources));
-                        } else {
-                            zoom_levels[tile.z as usize]
-                                .tiles
-                                .insert(*tile, TileSource::MultiBandUnaligned(tile_sources));
-                        }
+                    let cutouts = native_chunk_cutouts(&overview_geo_ref, &web_tile_georef, tile_size as i32, tiles_wide, tiles_high);
+                    let source = if meta.band_count == 1 {
+                        let sources: Vec<_> = cutouts.map(|(index, cutout)| (overview.chunk_locations[index], cutout)).collect();
+                        (!sources.is_empty()).then_some(TileSource::Unaligned(sources))
+                    } else {
+                        let sources: Vec<_> = cutouts
+                            .map(|(index, cutout)| {
+                                let locations = (0..meta.band_count as usize)
+                                    .map(|band| overview.chunk_locations[band * chunks_per_band + index])
+                                    .collect();
+                                (locations, cutout)
+                            })
+                            .collect();
+                        (!sources.is_empty()).then_some(TileSource::MultiBandUnaligned(sources))
+                    };
+                    if let Some(source) = source {
+                        zoom_levels[zoom_level as usize].tiles.insert(tile, source);
                     }
                 }
             }
@@ -357,7 +351,7 @@ fn generate_tiles_for_extent(geo_transform: GeoTransform, raster_size: RasterSiz
     tiles
 }
 
-fn generate_tiles_for_extent_unaligned(geo_ref: &GeoReference, zoom_level: i32) -> Vec<Tile> {
+fn generate_tiles_for_extent_unaligned(geo_ref: &GeoReference, zoom_level: i32) -> impl Iterator<Item = Tile> + use<> {
     // The geo_transform is from the highest zoom level, the origin does not match unaligned zoom levels
 
     let top_left = crs::web_mercator_to_lat_lon(geo_ref.top_left());
@@ -366,30 +360,61 @@ fn generate_tiles_for_extent_unaligned(geo_ref: &GeoReference, zoom_level: i32) 
     let top_left_tile = Tile::for_coordinate(top_left, zoom_level);
     let bottom_right_tile = Tile::for_coordinate(bottom_right, zoom_level);
 
-    let tiles_wide = bottom_right_tile.x - top_left_tile.x + 1;
-    let tiles_high = bottom_right_tile.y - top_left_tile.y + 1;
-
-    let mut tiles = Vec::new();
-    // Iteration has to be done in row-major order so the tiles match the order of the tile lists from the COG
-    for ty in 0..tiles_high {
-        for tx in 0..tiles_wide {
-            let tile = Tile {
-                z: zoom_level,
-                x: top_left_tile.x + tx,
-                y: top_left_tile.y + ty,
-            };
-
-            tiles.push(tile);
-        }
-    }
-
-    tiles
+    (top_left_tile.y..=bottom_right_tile.y)
+        .flat_map(move |y| (top_left_tile.x..=bottom_right_tile.x).map(move |x| Tile { z: zoom_level, x, y }))
 }
 
-// For the given overview, create the web mercator bounds of each tiff tile at the given zoom level paired with the chunk locations for each band
-// Returns a vector of (chunk locations, geo reference) tuples
-// The geo reference is the bounding box of the COG tile in web mercator coordinates
-// The chunk locations is a list of chunk locations for each band of the COG tile
+fn overlapping_chunk_range(start: f64, end: f64, origin: f64, chunk_span: f64, chunk_count: usize) -> Range<usize> {
+    // A negative row span maps decreasing northings to increasing chunk indices.
+    // Pad for roundoff when reconstructing edges: even a tiny geometric overlap
+    // can produce a source with an empty cutout.
+    let coordinate_scale = origin.abs().max(start.abs()).max(end.abs());
+    let padding = (8.0 * f64::EPSILON / chunk_span.abs()) * coordinate_scale + 8.0 * f64::EPSILON * chunk_count as f64;
+    let first = ((start - origin) / chunk_span - padding).floor() as usize;
+    let end = ((end - origin) / chunk_span + padding).ceil() as usize;
+    first.min(chunk_count)..end.min(chunk_count)
+}
+
+fn native_chunk_cutouts<'a>(
+    overview: &'a GeoReference,
+    web_tile: &'a GeoReference,
+    tile_size: i32,
+    tiles_wide: usize,
+    tiles_high: usize,
+) -> impl Iterator<Item = (usize, CutOut)> + 'a {
+    let origin = overview.top_left();
+    let start = web_tile.top_left();
+    let end = web_tile.bottom_right();
+    let cell_size = overview.cell_size();
+    // Map web tile bounds to candidate rows and columns in the native grid.
+    let rows = overlapping_chunk_range(start.y(), end.y(), origin.y(), cell_size.y() * f64::from(tile_size), tiles_high);
+    let cols = overlapping_chunk_range(start.x(), end.x(), origin.x(), cell_size.x() * f64::from(tile_size), tiles_wide);
+    let web_bounds = web_tile.bounding_box();
+
+    // Visit candidates in TIFF order and clip edge chunks to the raster.
+    rows.flat_map(move |row| cols.clone().map(move |col| (row, col)))
+        .filter_map(move |(row, col)| {
+            let cell = Cell::from_row_col(row as i32 * tile_size, col as i32 * tile_size);
+            let height = Rows((overview.rows().count() - cell.row).min(tile_size));
+            let width = Columns((overview.columns().count() - cell.col).min(tile_size));
+            let lower_left_cell = Cell::from_row_col(cell.row + height.count() - 1, cell.col);
+            let bounds = GeoReference::with_bottom_left_origin(
+                "EPSG:3857",
+                RasterSize::with_rows_cols(height, width),
+                overview.cell_lower_left(lower_left_cell),
+                cell_size,
+                None::<f64>,
+            );
+            if !web_bounds.intersects(&bounds.bounding_box()) {
+                return None;
+            }
+            let cutout = intersect_georeference(&bounds, web_tile).ok()?;
+            Some((row * tiles_wide + col, cutout))
+        })
+}
+
+// Exhaustive reference for validating the indexed source mappings.
+#[cfg(test)]
 fn create_cog_tile_web_mercator_bounds(
     overview: &TiffOverview,
     geo_reference: &GeoReference, // georeference of the full cog image
@@ -401,7 +426,7 @@ fn create_cog_tile_web_mercator_bounds(
     let mut web_tiles = Vec::with_capacity(tiles_wide * tiles_high);
 
     let cell_size = CellSize::square(web_tile_pixel_size(zoom_level, tile_size));
-    let geo_ref_zoom_level = geotiff::utils::change_georef_cell_size(geo_reference, cell_size);
+    let geo_ref_zoom_level = utils::change_georef_cell_size(geo_reference, cell_size);
 
     let chunks_per_band = overview.chunk_locations.len() / band_count as usize;
     let tile_size = tile_size as i32;
@@ -967,6 +992,102 @@ mod mapping_tests {
             })
             .collect();
         Ok(meta)
+    }
+
+    #[test]
+    fn unaligned_index_matches_exhaustive_scan() -> Result<()> {
+        // Both half-tile shifts and one-axis alignment exercise candidate boundaries.
+        for (zoom, tile_size, band_count, dx, dy) in [
+            (4, 128, 1, 64.0, 64.0),
+            (14, 256, 3, 0.0, 128.0),
+            (20, 512, 3, 256.0, 0.0),
+            (10, 128, 1, -2.0, 2.0),
+            (12, 256, 1, -1e-7, 0.0),
+        ] {
+            let mut meta = mapping_metadata(tile_size, band_count, true)?;
+            let tile = Tile {
+                z: zoom,
+                x: (1 << (zoom - 1)) - 2,
+                y: (1 << (zoom - 1)) - 3,
+            };
+            let pixel_size = web_tile_pixel_size(zoom, tile_size);
+            let origin = crs::lat_lon_to_web_mercator(tile.upper_left()) + Point::new(dx * pixel_size, -dy * pixel_size);
+            // Rectangular grid with partial native chunks on the right and bottom at both levels.
+            let rows = tile_size * 3 - 10;
+            let cols = tile_size * 5 - 22;
+            meta.geo_reference = GeoReference::with_top_left_origin(
+                "EPSG:3857",
+                RasterSize::with_rows_cols(Rows(rows as i32), Columns(cols as i32)),
+                origin,
+                CellSize::square(pixel_size),
+                None::<f64>,
+            );
+            meta.overviews = [1, 2]
+                .into_iter()
+                .map(|factor| {
+                    let rows = rows / factor;
+                    let cols = cols / factor;
+                    let chunk_count = rows.div_ceil(tile_size) * cols.div_ceil(tile_size) * band_count;
+                    TiffOverview {
+                        raster_size: RasterSize::with_rows_cols(Rows(rows as i32), Columns(cols as i32)),
+                        chunk_locations: (0..chunk_count)
+                            .map(|i| match i % 7 {
+                                0 => TiffChunkLocation { offset: 0, size: 0 },
+                                _ => TiffChunkLocation {
+                                    offset: 1 + u64::from(i),
+                                    size: 1,
+                                },
+                            })
+                            .collect(),
+                    }
+                })
+                .collect();
+            let index = WebTiles::from_cog_metadata(&meta)?;
+
+            for (level, overview) in meta.overviews.iter().enumerate() {
+                let zoom = zoom - level as i32;
+                let cell_size = CellSize::square(web_tile_pixel_size(zoom, tile_size));
+                let overview_geo_ref = GeoReference::with_bottom_left_origin(
+                    "EPSG:3857",
+                    overview.raster_size,
+                    meta.geo_reference.bottom_left(),
+                    cell_size,
+                    None::<f64>,
+                );
+                let native_bounds = create_cog_tile_web_mercator_bounds(overview, &overview_geo_ref, zoom, tile_size, band_count)?;
+                let mut expected_tiles = 0;
+                for tile in generate_tiles_for_extent_unaligned(&meta.geo_reference, zoom) {
+                    let tile_geo_ref = GeoReference::with_bottom_left_origin(
+                        "EPSG:3857",
+                        RasterSize::square(tile_size as i32),
+                        crs::lat_lon_to_web_mercator(tile.bounds().southwest()),
+                        cell_size,
+                        Some(f64::NAN),
+                    );
+                    let mut expected = Vec::new();
+                    for (locations, bounds) in &native_bounds {
+                        if tile_geo_ref.intersects(bounds)?
+                            && let Ok(cutout) = intersect_georeference(bounds, &tile_geo_ref)
+                        {
+                            expected.push((locations.clone(), cutout));
+                        }
+                    }
+                    expected_tiles += usize::from(!expected.is_empty());
+                    let actual = match (band_count, index.tile_source(&tile)) {
+                        (_, None) => Vec::new(),
+                        (1, Some(TileSource::Unaligned(sources))) => {
+                            sources.iter().map(|(chunk, cutout)| (vec![*chunk], cutout.clone())).collect()
+                        }
+                        (_, Some(TileSource::MultiBandUnaligned(sources))) if band_count > 1 => sources.clone(),
+                        (_, source) => panic!("Unexpected source for {tile:?}: {source:?}"),
+                    };
+                    assert_eq!(actual, expected, "Tile {tile:?}, {tile_size}px, shift ({dx}, {dy})");
+                }
+                assert!(expected_tiles > 0);
+                assert_eq!(index.zoom_level_tile_sources(zoom).map(HashMap::len), Some(expected_tiles));
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -2023,7 +2144,7 @@ mod tests {
         let cog_path = create_unaligned_test_cog(tmp.path(), COG_TILE_SIZE)?;
         let cog = WebTilesReader::new(GeoTiffMetadata::from_file(&cog_path)?)?;
 
-        let tiles = super::generate_tiles_for_extent_unaligned(&cog.cog_metadata().geo_reference, 7);
+        let tiles: Vec<_> = super::generate_tiles_for_extent_unaligned(&cog.cog_metadata().geo_reference, 7).collect();
         assert_eq!(tiles.len(), 6);
         assert_eq!(
             tiles,
@@ -2046,7 +2167,7 @@ mod tests {
         let cog_path = create_unaligned_test_cog(tmp.path(), COG_TILE_SIZE * 2)?;
         let cog = WebTilesReader::new(GeoTiffMetadata::from_file(&cog_path)?)?;
 
-        let tiles = super::generate_tiles_for_extent_unaligned(&cog.cog_metadata().geo_reference, 7);
+        let tiles: Vec<_> = super::generate_tiles_for_extent_unaligned(&cog.cog_metadata().geo_reference, 7).collect();
         assert_eq!(tiles.len(), 6);
         assert_eq!(
             tiles,
