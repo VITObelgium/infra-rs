@@ -99,9 +99,7 @@ impl CogTileProvider {
             return Err(Error::InvalidArgument("Invalid COG tile size requested".to_string()));
         }
 
-        let band = meta.band_nr.unwrap_or(1);
-        let band =
-            geotiff::BandIndex::new(band).ok_or_else(|| Error::InvalidArgument("Band index is 1-based and must be >= 1".to_string()))?;
+        let band = Self::band_index(meta)?;
         Ok(Self::reader(meta)?
             .read_tile_data_as::<T>(tile, band, &mut std::fs::File::open(&meta.path)?)?
             .unwrap_or_else(DenseArray::empty))
@@ -286,9 +284,27 @@ impl CogTileProvider {
     //     Err(Error::Runtime("Extent value range not supported for vector tiles".to_string()))
     // }
 
-    // pub fn raster_pixel(_meta: &LayerMetadata, _coord: Coordinate) -> Result<Option<f32>> {
-    //     Err(Error::Runtime("Raster pixel not supported for vector tiles".to_string()))
-    // }
+    fn band_index(meta: &LayerMetadata) -> Result<geotiff::BandIndex> {
+        geotiff::BandIndex::new(meta.band_nr.unwrap_or(1))
+            .ok_or_else(|| Error::InvalidArgument("Band index is 1-based and must be >= 1".to_string()))
+    }
+
+    pub(crate) fn raster_pixel(meta: &LayerMetadata, coord: Coordinate, dpi_ratio: u8) -> Result<Option<f32>> {
+        if dpi_ratio != 1 {
+            return Err(Error::InvalidArgument("DPI ratio is not supported for COG tiles".to_string()));
+        }
+
+        let reader = Self::reader(meta)?;
+        let tile = Tile::for_coordinate(coord, meta.max_zoom);
+        let Some((x, y)) = tile.coordinate_pixel_offset(coord, reader.cog_metadata().chunk_row_length()) else {
+            return Ok(None);
+        };
+        let data = reader.read_tile_data(&tile, Self::band_index(meta)?, std::fs::File::open(&meta.path)?)?;
+        // Sparse chunks decode to empty arrays. cell_value checks native nodata before casting.
+        Ok(data
+            .filter(|array| !array.is_empty())
+            .and_then(|array| array.cell_value::<f32>(geo::Cell::from_row_col(y as i32, x as i32))))
+    }
 }
 
 impl TileProvider for CogTileProvider {
@@ -297,28 +313,7 @@ impl TileProvider for CogTileProvider {
     }
 
     fn get_raster_value(&self, layer_id: LayerId, coord: Coordinate, dpi_ratio: u8) -> Result<Option<f32>> {
-        let meta = self.layer_ref(layer_id)?;
-        let tile = Tile::for_coordinate(coord, meta.max_zoom);
-        let tile_size = meta.tile_size.unwrap_or(256);
-
-        let tile_data = self.get_tile(
-            layer_id,
-            &TileRequest {
-                tile,
-                dpi_ratio,
-                tile_size,
-                tile_format: TileFormat::RasterTile,
-            },
-        )?;
-
-        if !tile_data.data.is_empty()
-            && let Some((x, y)) = tile.coordinate_pixel_offset(coord, tile_size)
-        {
-            let index = (y * tile_size + x) as usize;
-            Ok(tile_data.data.get(index).map(|v| *v as f32))
-        } else {
-            Ok(None)
-        }
+        Self::raster_pixel(self.layer_ref(layer_id)?, coord, dpi_ratio)
     }
 
     fn get_tile(&self, layer_id: LayerId, req: &TileRequest) -> Result<TileData> {

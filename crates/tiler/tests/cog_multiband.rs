@@ -1,9 +1,9 @@
 use std::{ops::Range, path::PathBuf, sync::Arc};
 
 use gdal::{DriverManager, Metadata as _, raster::Buffer};
-use geo::{Array, DenseArray, GeoReference, RasterScale, Tile, raster::algo::gdal::translate};
+use geo::{Array, Coordinate, DenseArray, GeoReference, RasterScale, Tile, raster::algo::gdal::translate};
 use raster_tile::RasterTileIO;
-use tiler::{DynamicTileProvider, LayerMetadata, LayerSourceType, Result, TileFormat, TileRequest};
+use tiler::{DynamicTileProvider, LayerMetadata, LayerSourceType, Result, TileFormat, TileProvider, TileRequest};
 
 struct Fixture {
     _directory: tempfile::TempDir,
@@ -13,10 +13,13 @@ struct Fixture {
 
 impl Fixture {
     fn new(sparse_second_band: bool, compression: &str) -> Result<Self> {
+        let tile = Tile { z: 8, x: 128, y: 128 };
+        Self::from_dataset(tile, fixture_dataset(tile, sparse_second_band)?, compression)
+    }
+
+    fn from_dataset(tile: Tile, dataset: gdal::Dataset, compression: &str) -> Result<Self> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("multiband.tif");
-        let tile = Tile { z: 8, x: 128, y: 128 };
-        let dataset = fixture_dataset(tile, sparse_second_band)?;
         let options = vec![
             "-of".into(),
             "COG".into(),
@@ -87,6 +90,58 @@ fn write_fixture_band(dataset: &gdal::Dataset, index: usize, sparse_second_band:
 
 fn read(meta: &LayerMetadata, req: &TileRequest, bands: Range<usize>) -> Result<Vec<DenseArray<f32>>> {
     DynamicTileProvider::get_multiband_tile_for_layer(meta, req, bands)
+}
+
+#[test]
+fn samples_native_float_bands_and_masked_corner_through_both_providers() -> Result<()> {
+    let tile = Tile { z: 8, x: 128, y: 128 };
+    let mut dataset = DriverManager::get_driver_by_name("MEM")?.create_with_band_type::<f32, _>("", 256, 256, 2)?;
+    dataset.set_geo_transform(&GeoReference::from_tile(&tile, 256, 1).geo_transform().into())?;
+    dataset.set_projection("EPSG:3857")?;
+    for (index, value) in [(1, -12.5), (2, 42.25)] {
+        let mut band = dataset.rasterband(index)?;
+        band.set_no_data_value(Some(-9999.0))?;
+        band.fill(value, None)?;
+        band.write((0, 0), (1, 1), &mut Buffer::new((1, 1), vec![-9999.0_f32]))?;
+    }
+    let fixture = Fixture::from_dataset(tile, dataset, "LERC")?;
+    let direct = tiler::tileproviderfactory::create_single_file_tile_provider(&fixture.path, &Default::default())?;
+    let mut dynamic = DynamicTileProvider::default();
+    dynamic.add_file(&fixture.path)?;
+    let interior = Coordinate {
+        latitude: -0.5,
+        longitude: 0.75,
+    };
+    let corner = Coordinate {
+        latitude: -0.002,
+        longitude: 0.002,
+    };
+    for provider in [direct.as_ref(), &dynamic as &dyn TileProvider] {
+        let layers = provider.layers();
+        assert_eq!(layers.len(), 2);
+        for layer in layers {
+            assert_eq!(layer.source_format, LayerSourceType::CloudOptimizedGeoTiff);
+            let expected = if layer.band_nr == Some(1) { -12.5 } else { 42.25 };
+            assert_eq!(provider.get_raster_value(layer.id, interior, 1)?, Some(expected));
+            assert_eq!(provider.get_raster_value(layer.id, corner, 1)?, None);
+            assert!(provider.get_raster_value(layer.id, interior, 2).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn samples_native_integer_nodata_and_sparse_band_as_missing() -> Result<()> {
+    let fixture = Fixture::new(true, "NONE")?;
+    let layers = fixture.layers()?;
+    let sample = |band: usize, latitude| {
+        DynamicTileProvider::get_raster_value_for_layer(&layers[band - 1], Coordinate { latitude, longitude: 0.5 }, 1)
+    };
+    assert_eq!(sample(1, -0.5)?, Some(10.0));
+    assert_eq!(sample(1, -0.01)?, None);
+    assert_eq!(sample(2, -0.5)?, None);
+    assert_eq!(sample(1, 0.5)?, None);
+    Ok(())
 }
 
 #[test]

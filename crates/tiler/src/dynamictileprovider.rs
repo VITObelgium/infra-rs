@@ -80,8 +80,8 @@ impl DynamicTileProvider {
 
     pub fn get_raster_value_for_layer(layer: &LayerMetadata, coord: Coordinate, dpi_ratio: u8) -> Result<Option<f32>> {
         match layer.source_format {
-            LayerSourceType::CloudOptimizedGeoTiff
-            | LayerSourceType::GeoTiff
+            LayerSourceType::CloudOptimizedGeoTiff => CogTileProvider::raster_pixel(layer, coord, dpi_ratio),
+            LayerSourceType::GeoTiff
             | LayerSourceType::GeoPackage
             | LayerSourceType::ArcAscii
             | LayerSourceType::Vrt
