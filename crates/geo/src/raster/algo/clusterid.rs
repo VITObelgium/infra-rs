@@ -201,7 +201,7 @@ fn compute_cluster_id_of_obstacle_cell(
     cell: Cell,
     cluster_id_map: &mut impl Array<Pixel = i32>,
     obstacle_map: &impl Array<Pixel = u8>,
-    cluster_size: &mut [i32],
+    cluster_size: &[usize],
 ) {
     let rows = cluster_id_map.rows();
     let cols = cluster_id_map.columns();
@@ -225,21 +225,12 @@ fn compute_cluster_id_of_obstacle_cell(
         }
     }
 
-    let mut cluster_id = -1;
-    let mut most_count = 9;
-
-    for (&id, &count) in &count_neighbors {
-        if cluster_id == -1 || most_count < count {
-            cluster_id = id;
-            most_count = count;
-        } else if most_count == count && cluster_size[cluster_id as usize] > cluster_size[id as usize] {
-            cluster_id = id;
-        }
-    }
-
-    if cluster_id > 0 {
-        cluster_id_map.set_cell_value(cell, Some(cluster_id));
-        cluster_size[cluster_id as usize] += 1;
+    // Prefer more neighbors, then the smaller original cluster, then the lower scan-order ID.
+    let owner = count_neighbors
+        .into_iter()
+        .min_by_key(|&(id, count)| (std::cmp::Reverse(count), cluster_size[id as usize], id));
+    if let Some((id, _)) = owner {
+        cluster_id_map.set_cell_value(cell, Some(id));
     } else if !obstacle_map.cell_is_nodata(cell) && obstacle_map[cell] > 0 {
         cluster_id_map.set_cell_value(cell, Some(0));
     }
@@ -264,7 +255,7 @@ where
     let mut cluster_id = 0;
     let mut border = FiLo::new(rows, cols);
 
-    let mut cluster_size = vec![0; rows * cols];
+    let mut cluster_size = vec![0_usize]; // IDs start at one.
     for r in 0..rows.count() {
         for c in 0..cols.count() {
             let cell = Cell::from_row_col(r, c);
@@ -275,6 +266,7 @@ where
                 && obstacle_map[cell] == 0
             {
                 cluster_id += 1;
+                cluster_size.push(0);
                 border.clear();
                 let cluster_value = cat_map[cell];
                 insert_border_cell(cell, &mut mark, &mut border);
@@ -283,6 +275,7 @@ where
                     let cell = border.pop_head();
                     mark[cell] = MARK_DONE;
                     result[cell] = cluster_id;
+                    cluster_size[cluster_id as usize] += 1;
 
                     visit_neighbour_cells(cell, rows, cols, |neighbour| {
                         handle_cell_with_obstacles_straight(neighbour, cat_map, cluster_value, obstacle_map, &mut mark, &mut border);
@@ -301,7 +294,7 @@ where
             let cell = Cell::from_row_col(r, c);
             if !cat_map.cell_is_nodata(cell) && !obstacle_map.cell_is_nodata(cell) && cat_map[cell] > 0 && obstacle_map[cell] > 0 {
                 assert_eq!(mark[cell], MARK_TODO);
-                compute_cluster_id_of_obstacle_cell(cell, &mut result, obstacle_map, &mut cluster_size);
+                compute_cluster_id_of_obstacle_cell(cell, &mut result, obstacle_map, &cluster_size);
             }
         }
     }
@@ -658,6 +651,23 @@ mod genericgeotests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn obstacle_ties_prefer_smaller_cluster_then_lower_id() -> crate::Result<()> {
+        use super::*;
+        use crate::array::{Columns, Rows};
+        for (width, expected) in [(3, 1), (4, 2)] {
+            let size = RasterSize::with_rows_cols(Rows(1), Columns(width));
+            let categories = DenseArray::<i32>::filled_with(Some(1), RasterMetadata::sized_for_type::<i32>(size));
+            let mut obstacles = DenseArray::<u8>::zeros(RasterMetadata::sized_for_type::<u8>(size));
+            let obstacle = Cell::from_row_col(0, width - 2);
+            obstacles[obstacle] = 1;
+            for _ in 0..64 {
+                let result = cluster_id_with_obstacles(&categories, &obstacles)?;
+                assert_eq!(result[obstacle], expected);
+            }
+        }
+        Ok(())
+    }
 
     #[cfg(feature = "gdal")]
     #[test]
