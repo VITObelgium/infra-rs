@@ -106,6 +106,12 @@ impl WebTiles {
                 "COG requires a positive tile size, band count, and at least one image level".into(),
             ));
         }
+        if !meta.supports_native_tile_decoding() {
+            return Err(Error::InvalidArgument("Unsupported native COG layout or compression".into()));
+        }
+        if meta.geo_reference.projection() != "EPSG:3857" && meta.geo_reference.epsg() != Some(crs::epsg::WGS84_WEB_MERCATOR) {
+            return Err(Error::InvalidArgument("Native COG tiles require EPSG:3857".into()));
+        }
         let raster_size = meta.geo_reference.raster_size();
         if raster_size.rows.count() <= 0 || raster_size.cols.count() <= 0 {
             return Err(Error::InvalidArgument("COG raster dimensions must be positive".into()));
@@ -117,10 +123,11 @@ impl WebTiles {
             ));
         }
         let bottom_right = meta.geo_reference.bottom_right();
-        if !meta.geo_reference.geo_transform().coefficients().into_iter().all(f64::is_finite)
-            || !bottom_right.x().is_finite()
-            || !bottom_right.y().is_finite()
-        {
+        let coefficients = meta.geo_reference.geo_transform().coefficients();
+        if coefficients[2] != 0.0 || coefficients[4] != 0.0 || (cell_size.x() + cell_size.y()).abs() > 1e-6 {
+            return Err(Error::InvalidArgument("Native COG tiles require unrotated square pixels".into()));
+        }
+        if !coefficients.into_iter().all(f64::is_finite) || !bottom_right.x().is_finite() || !bottom_right.y().is_finite() {
             return Err(Error::InvalidArgument("COG georeferencing must be finite".into()));
         }
         let standard_pixel_size = cell_size.x() * f64::from(tile_size) / f64::from(Tile::TILE_SIZE);
@@ -148,6 +155,17 @@ impl WebTiles {
                 "The main COG file content is not scaled to match a web zoom level, COG pixel size {expected_pixel_size}, zoom level {max_zoom} pixel size {}",
                 cell_size.x()
             )));
+        }
+        // Each level maps to exactly one lower XYZ zoom without resampling.
+        for (level, overview) in meta.overviews.iter().enumerate() {
+            let factor = 1_i64 << level;
+            if i64::from(overview.raster_size.cols.count()) * factor != i64::from(raster_size.cols.count())
+                || i64::from(overview.raster_size.rows.count()) * factor != i64::from(raster_size.rows.count())
+            {
+                return Err(Error::InvalidArgument(format!(
+                    "COG level {level} must match a {factor}x reduction of the base grid"
+                )));
+            }
         }
         let mut zoom_levels = vec![ZoomLevelInfo::default(); max_zoom as usize + 1];
 
@@ -1143,6 +1161,37 @@ mod mapping_tests {
             invalid.overviews[0].raster_size = size;
             assert!(matches!(WebTilesReader::new(invalid), Err(Error::InvalidArgument(_))));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_non_xyz_grids_at_matching_x_resolution() -> Result<()> {
+        let meta = mapping_metadata(256, 1, false)?;
+        for projection in ["", "EPSG:4326"] {
+            let mut invalid = meta.clone();
+            invalid.geo_reference.set_projection(projection.into());
+            assert!(WebTilesReader::new(invalid).is_err());
+        }
+        for index in [2, 4, 5] {
+            let mut invalid = meta.clone();
+            let mut transform = meta.geo_reference.geo_transform().coefficients();
+            transform[index] += 1.0;
+            invalid.geo_reference = GeoReference::new("EPSG:3857", meta.geo_reference.raster_size(), transform.into(), None, None);
+            assert!(WebTilesReader::new(invalid).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn requires_successive_twofold_overviews() -> Result<()> {
+        let mut meta = mapping_metadata(256, 1, false)?;
+        let mut overview = meta.overviews[0].clone();
+        overview.raster_size = RasterSize::square(128);
+        meta.overviews.push(overview.clone());
+        WebTilesReader::new(meta.clone())?;
+        overview.raster_size = RasterSize::with_rows_cols(Rows(64), Columns(32));
+        meta.overviews.push(overview);
+        assert!(WebTilesReader::new(meta).is_err());
         Ok(())
     }
 

@@ -131,6 +131,12 @@ impl GeoTiffMetadata {
         }
     }
 
+    pub(crate) fn supports_native_tile_decoding(&self) -> bool {
+        self.is_tiled()
+            && (self.band_count == 1 || self.interleave != Interleave::Pixel)
+            && (cfg!(feature = "deflate") || !matches!(self.compression, Some(Compression::Deflate | Compression::LercDeflate)))
+    }
+
     pub fn is_tiled(&self) -> bool {
         matches!(self.data_layout, ChunkDataLayout::Tiled(_))
     }

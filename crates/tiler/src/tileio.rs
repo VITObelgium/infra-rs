@@ -252,7 +252,13 @@ pub fn read_tile_data<T: ArrayNum + Num + GdalType>(
 ) -> Result<DenseArray<T>> {
     let start = std::time::Instant::now();
 
-    let raw_tile_data = if !meta.source_is_web_mercator {
+    // GDAL Translate's -projwin cannot handle rotated transforms even in EPSG:3857.
+    let translate = meta.source_is_web_mercator
+        && meta.geo_reference.as_ref().is_some_and(|reference| {
+            let [_, dx, skew_x, _, skew_y, dy] = reference.geo_transform().coefficients();
+            dx > 0.0 && dy < 0.0 && skew_x == 0.0 && skew_y == 0.0
+        });
+    let raw_tile_data = if !translate {
         read_raster_tile_warped(meta.path.as_path(), band_nr, tile, dpi_ratio, tile_size)?
     } else {
         read_raster_tile(meta.path.as_path(), band_nr, tile, dpi_ratio, tile_size)?
@@ -265,7 +271,7 @@ pub fn read_tile_data<T: ArrayNum + Num + GdalType>(
         tile.x(),
         tile.y(),
         dpi_ratio,
-        if meta.source_is_web_mercator { "Translate" } else { "Warp" },
+        if translate { "Translate" } else { "Warp" },
         start.elapsed().as_millis(),
         type_string::<T>(),
         std::thread::current().id(),

@@ -25,7 +25,11 @@ pub fn create_single_file_tile_provider(path: &Path, opts: &TileProviderOptions)
             return Ok(Box::new(MbtilesTileProvider::new(path)?));
         }
         if raster_type == RasterFileFormat::GeoTiff && CogTileProvider::tiff_is_cog(path) {
-            return Ok(Box::new(CogTileProvider::new(path, opts)?));
+            // The signature describes file layout, not XYZ or decoder compatibility.
+            match CogTileProvider::new(path, opts) {
+                Ok(provider) => return Ok(Box::new(provider)),
+                Err(error) => log::debug!("Using raster backend for {}: {error}", path.display()),
+            }
         }
         if WarpingTileProvider::supports_raster_type(raster_type) {
             return Ok(Box::new(WarpingTileProvider::new(path, opts)?));

@@ -269,3 +269,66 @@ fn invalid_ranges_and_unsupported_requests_return_errors() -> Result<()> {
     assert!(read(&meta, &request, 1..4).is_err());
     Ok(())
 }
+
+#[test]
+fn dynamic_provider_reads_non_native_cogs_through_raster_backend() -> Result<()> {
+    use tiler::TileProvider as _;
+
+    let directory = tempfile::tempdir()?;
+    let tile = Tile { z: 8, x: 128, y: 128 };
+    for case in ["geographic", "rotated", "pixel", "deflate"] {
+        let path = directory.path().join(format!("{case}.tif"));
+        let bands = if case == "pixel" { 3 } else { 1 };
+        let mut dataset = DriverManager::get_driver_by_name("MEM")?.create_with_band_type::<u16, _>("", 256, 256, bands)?;
+        let mut transform = GeoReference::from_tile(&tile, 256, 1).geo_transform().coefficients();
+        if case == "geographic" {
+            dataset.set_projection("EPSG:4326")?;
+            let step = 360.0 / 65536.0;
+            transform = [0.0, step, 0.0, 0.0, 0.0, -step];
+        } else {
+            dataset.set_projection("EPSG:3857")?;
+            if case == "rotated" {
+                transform[2] = transform[1] / 4.0;
+            }
+        }
+        dataset.set_geo_transform(&transform)?;
+        for band in 1..=bands {
+            dataset.rasterband(band)?.fill(10.0 * band as f64, None)?;
+        }
+        let codec = if case == "deflate" { "DEFLATE" } else { "NONE" };
+        let options = vec![
+            "-of".into(),
+            "COG".into(),
+            "-co".into(),
+            "BLOCKSIZE=256".into(),
+            "-co".into(),
+            format!("COMPRESS={codec}"),
+            "-co".into(),
+            "INTERLEAVE=PIXEL".into(),
+        ];
+        translate(&dataset, &path, &options)?;
+        if case == "pixel" {
+            let output = gdal::Dataset::open(&path)?;
+            assert_eq!(output.metadata_item("INTERLEAVE", "IMAGE_STRUCTURE").as_deref(), Some("PIXEL"));
+        }
+        let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+        file.set_len(file.metadata()?.len().max(16 * 1024))?;
+        assert!(geo::geotiff::io::file_is_cog(&path), "{case}");
+
+        let mut provider = DynamicTileProvider::default();
+        let layers = provider.add_file(&path)?;
+        assert_eq!(layers.len(), bands, "{case}");
+        let layer = &layers[bands - 1];
+        assert_eq!(layer.source_format, LayerSourceType::GeoTiff, "{case}");
+        let request = TileRequest {
+            tile,
+            dpi_ratio: 1,
+            tile_size: 256,
+            tile_format: TileFormat::RasterTile,
+        };
+        let result = provider.get_tile(layer.id, &request)?;
+        let pixels = DenseArray::<u16>::from_raster_tile_bytes(&result.data)?;
+        assert_eq!(pixels.as_slice()[128 * 256 + 128], 10 * bands as u16, "{case}");
+    }
+    Ok(())
+}
