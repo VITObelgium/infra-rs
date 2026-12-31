@@ -36,9 +36,6 @@ pub fn detect_raster_range(raster_path: &std::path::Path, band_nr: usize, bbox: 
     let options: Vec<String> = vec![
         "-b".to_string(),
         band_nr.to_string(),
-        "-stats".to_string(),
-        "-ot".to_string(),
-        "Float32".to_string(),
         "-of".to_string(),
         "MEM".to_string(),
         "-ovr".to_string(),
@@ -62,21 +59,11 @@ pub fn detect_raster_range(raster_path: &std::path::Path, band_nr: usize, bbox: 
         timestamp
     ));
 
-    if let Ok(ds) = raster::algo::gdal::translate(&Dataset::open(raster_path)?, output_path.as_path(), &options)
-        && let Ok(Some(stats)) = ds.rasterband(band_nr)?.get_statistics(true, true)
-    {
-        log::info!("Value range: [{:.2} <-> {:.2}]", stats.min, stats.max);
-        return Ok(Range {
-            start: stats.min,
-            end: stats.max,
-        });
-    }
-
-    Err(Error::Runtime(format!(
-        "Failed to obtain value range for bbox: {} - {}",
-        bbox.northwest(),
-        bbox.southeast(),
-    )))
+    let ds = raster::algo::gdal::translate(&Dataset::open(raster_path)?, &output_path, &options)?;
+    // `-b` selects the source band; the translated dataset has only one band.
+    let stats = ds.rasterband(1)?.compute_raster_min_max(false)?;
+    log::info!("Value range: [{} <-> {}]", stats.min, stats.max);
+    Ok(stats.min..stats.max)
 }
 
 pub fn read_raster_tile<T: ArrayNum + GdalType>(
@@ -450,6 +437,58 @@ fn update_band_statistics(band: &gdal::raster::RasterBand<'_>, metadata: &mut La
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_range_fixture(path: &std::path::Path) -> Result<LatLonBounds> {
+        let driver = gdal::DriverManager::get_driver_by_name("GTiff")?;
+        let mut source = driver.create_with_band_type::<u32, _>(path, 4, 1, 2)?;
+        source.set_spatial_ref(&gdal::spatial_ref::SpatialRef::from_epsg(4326)?)?;
+        source.set_geo_transform(&[0., 1., 0., 1., 0., -1.])?;
+        for (band, values) in [(1, vec![0, 7, 11, 99]), (2, vec![0, 16_777_217, 16_777_219, 99_999_999u32])] {
+            source
+                .rasterband(band)?
+                .write((0, 0), (4, 1), &mut gdal::raster::Buffer::new((4, 1), values))?;
+        }
+        source.close()?;
+        Ok(LatLonBounds::hull(
+            geo::Coordinate {
+                latitude: 0.,
+                longitude: 1.,
+            },
+            geo::Coordinate {
+                latitude: 1.,
+                longitude: 3.,
+            },
+        ))
+    }
+
+    #[test]
+    fn extent_range_preserves_selected_band_and_precision_for_both_providers() -> Result<()> {
+        use crate::{DynamicTileProvider, TileProvider, WarpingTileProvider};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("ranges.tif");
+        let extent = write_range_fixture(&path)?;
+        let direct = WarpingTileProvider::new(&path, &TileProviderOptions::default())?;
+        let mut dynamic = DynamicTileProvider::default();
+        dynamic.add_file(&path)?;
+        for provider in [&direct as &dyn TileProvider, &dynamic] {
+            let layers = provider.layers();
+            for (band, expected) in [(1, 7.0..11.0), (2, 16_777_217.0..16_777_219.0)] {
+                let layer = layers.iter().find(|layer| layer.band_nr == Some(band)).unwrap();
+                assert_eq!(provider.extent_value_range(layer.id, extent, None)?, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn extent_range_propagates_translation_error_for_missing_band() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("ranges.tif");
+        let extent = write_range_fixture(&path)?;
+        assert!(matches!(detect_raster_range(&path, 3, extent), Err(Error::GeoError(_))));
+        Ok(())
+    }
 
     #[test]
     fn warped_tile_returns_pixels_and_skips_tiles_outside_source() -> Result<()> {
