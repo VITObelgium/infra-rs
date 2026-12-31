@@ -324,20 +324,24 @@ pub fn warp<T: ArrayNum>(src: &DenseRaster<T>, opts: &WarpOptions) -> Result<Den
     if opts.error_threshold > 0.0 {
         warp_with_interpolation(src, &mut dst, &coord_trans, opts)?;
     } else {
-        warp_exact(src, &mut dst, &coord_trans, opts)?;
+        warp_exact(src, &mut dst, &coord_trans, opts.num_threads)?;
     }
 
     Ok(dst)
 }
 
 #[cfg(all(feature = "rayon", feature = "proj4rs"))]
-fn create_scoped_thread_pool(thread_count: Option<usize>) -> Result<rayon::ThreadPool> {
+fn warp_thread_pool(threads: NumThreads) -> Result<Option<rayon::ThreadPool>> {
     let mut pool_builder = rayon::ThreadPoolBuilder::new();
-    if let Some(count) = thread_count {
+    if let NumThreads::Count(count) = threads {
+        if count <= 1 {
+            return Ok(None);
+        }
         pool_builder = pool_builder.num_threads(count);
     }
     pool_builder
         .build()
+        .map(Some)
         .map_err(|e| Error::Runtime(format!("Failed to create threadpool: {e}")))
 }
 
@@ -345,35 +349,27 @@ fn warp_exact<T: ArrayNum>(
     src: &DenseRaster<T>,
     dst: &mut DenseRaster<T>,
     coord_trans: &CoordinateTransformer,
-    opts: &WarpOptions,
+    _threads: NumThreads,
 ) -> Result<()> {
     let cols = dst.size().cols.count() as usize;
     let meta = dst.metadata().clone();
 
-    let thread_count = match opts.num_threads {
-        NumThreads::AllCpus => None,
-        NumThreads::Count(val) => Some(val),
-    };
-
-    if thread_count.is_some_and(|count| count <= 1) || !cfg!(feature = "rayon") {
-        // Working buffer for transformed points outside the loop to avoid allocation overhead
-        let mut points = Vec::with_capacity(dst.size().cols.count() as usize);
-        for (row, row_slice) in dst.as_mut_slice().chunks_mut(cols).enumerate() {
-            transform_row_exact(row_slice, &meta, row as i32, coord_trans, src, &mut points)?;
-        }
-    } else {
-        // proj is not threadsafe so only allow parallel warp with proj4rs
-        #[cfg(all(feature = "rayon", feature = "proj4rs"))]
-        {
-            use rayon::prelude::*;
-            let _pool = create_scoped_thread_pool(thread_count)?;
+    #[cfg(all(feature = "rayon", feature = "proj4rs"))]
+    if let Some(pool) = warp_thread_pool(_threads)? {
+        use rayon::prelude::*;
+        return pool.install(|| {
             dst.as_mut_slice().par_chunks_mut(cols).enumerate().try_for_each(|(r, row)| {
                 let mut points = Vec::with_capacity(cols);
                 transform_row_exact(row, &meta, r as i32, coord_trans, src, &mut points)
-            })?;
-        }
+            })
+        });
     }
 
+    // Working buffer for transformed points outside the loop to avoid allocation overhead
+    let mut points = Vec::with_capacity(dst.size().cols.count() as usize);
+    for (row, row_slice) in dst.as_mut_slice().chunks_mut(cols).enumerate() {
+        transform_row_exact(row_slice, &meta, row as i32, coord_trans, src, &mut points)?;
+    }
     Ok(())
 }
 
@@ -407,31 +403,23 @@ fn warp_with_interpolation<T: ArrayNum>(
 
     let cols = dst.size().cols.count() as usize;
     let error_threshold = opts.error_threshold * target_georef.cell_size().x();
-    let thread_count = match opts.num_threads {
-        NumThreads::AllCpus => None,
-        NumThreads::Count(val) => Some(val),
-    };
-
-    if thread_count.is_some_and(|count| count <= 1) || !cfg!(feature = "rayon") {
-        for (row, (row_slice, row_points)) in dst.as_mut_slice().chunks_mut(cols).zip(row_points_chunks).enumerate() {
-            process_row_with_interpolation(row_slice, row_points, row, &target_georef, coord_trans, src, error_threshold, cols)?;
-        }
-    } else {
-        #[cfg(all(feature = "rayon", feature = "proj4rs"))]
-        {
-            use rayon::prelude::*;
-            let _pool = create_scoped_thread_pool(thread_count)?;
-
+    #[cfg(all(feature = "rayon", feature = "proj4rs"))]
+    if let Some(pool) = warp_thread_pool(opts.num_threads)? {
+        use rayon::prelude::*;
+        return pool.install(|| {
             dst.as_mut_slice()
                 .par_chunks_mut(cols)
                 .zip(row_points_chunks)
                 .enumerate()
                 .try_for_each(|(row, (row_slice, row_points))| {
                     process_row_with_interpolation(row_slice, row_points, row, &target_georef, coord_trans, src, error_threshold, cols)
-                })?;
-        }
+                })
+        });
     }
 
+    for (row, (row_slice, row_points)) in dst.as_mut_slice().chunks_mut(cols).zip(row_points_chunks).enumerate() {
+        process_row_with_interpolation(row_slice, row_points, row, &target_georef, coord_trans, src, error_threshold, cols)?;
+    }
     Ok(())
 }
 
