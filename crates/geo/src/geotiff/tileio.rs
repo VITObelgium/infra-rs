@@ -10,7 +10,7 @@ use crate::{
     Result, Rows,
     geotiff::{
         TiffChunkLocation,
-        io::{parse_chunk_data_into_buffer, read_chunk},
+        io::{self, parse_chunk_data_into_buffer},
     },
     raster::{Compression, Predictor, intersection::CutOut},
 };
@@ -23,12 +23,12 @@ pub fn read_tile_data<T: ArrayNum>(
     predictor: Option<Predictor>,
     reader: &mut (impl Read + Seek),
 ) -> Result<DenseArray<T>> {
+    io::tile_cells::<T>(tile_size)?;
     if cog_location.size == 0 {
         return Ok(DenseArray::empty());
     }
 
-    let mut cog_chunk = vec![0; cog_location.size as usize];
-    read_chunk(cog_location, reader, &mut cog_chunk)?;
+    let cog_chunk = io::read_payload(cog_location, reader)?;
     parse_tile_data(tile_size, nodata, compression, predictor, None, &cog_chunk)
 }
 
@@ -40,9 +40,14 @@ pub fn parse_tile_data<T: ArrayNum>(
     cutout: Option<&CutOut>,
     chunk_data: &[u8],
 ) -> Result<DenseArray<T>> {
+    io::compressed_size(0, chunk_data.len() as u64)?;
+    let cells = io::tile_cells::<T>(tile_size)?;
+    if let Some(window) = cutout {
+        io::decoded_cells(window.rows as usize, window.cols as usize, size_of::<T>(), 1, cells)?;
+    }
     let raster_size = RasterSize::square(tile_size as i32);
     let mut meta = RasterMetadata::sized_with_nodata(raster_size, nodata);
-    let mut tile_data = AlignedVecUnderConstruction::new(raster_size.cell_count());
+    let mut tile_data = AlignedVecUnderConstruction::new(cells);
 
     parse_tile_data_into_slice(tile_size, nodata, compression, predictor, chunk_data, unsafe {
         tile_data.as_slice_mut()
@@ -69,7 +74,9 @@ pub fn parse_tile_data_into_slice<T: ArrayNum>(
     chunk_data: &[u8],
     tile_data: &mut [T],
 ) -> Result<()> {
-    assert_eq!(tile_data.len(), tile_size as usize * tile_size as usize);
+    if tile_data.len() != io::tile_cells::<T>(tile_size)? {
+        return Err(crate::Error::InvalidArgument("TIFF tile buffer size mismatch".into()));
+    }
     parse_chunk_data_into_buffer(tile_size, nodata, compression, predictor, chunk_data, tile_data)?;
     Ok(())
 }

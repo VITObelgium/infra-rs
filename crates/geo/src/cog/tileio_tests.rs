@@ -24,12 +24,20 @@ impl Read for VirtualReader {
 
 impl Seek for VirtualReader {
     fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        if position == SeekFrom::End(0) {
+            return Ok(u64::MAX);
+        }
         let SeekFrom::Start(position) = position else {
             return Err(std::io::Error::other("Expected absolute seek"));
         };
         self.position = position;
         Ok(position)
     }
+}
+
+fn read_bands(locations: &[TiffChunkLocation], reader: &mut (impl Read + Seek), cancelled: &impl Fn() -> bool) -> Result<BandBuffer> {
+    let source = TileSource::MultiBandAligned(locations.to_vec());
+    Ok(read_buffers(&source, &(1..locations.len() + 1), reader, cancelled)?.remove(0))
 }
 
 fn distant_bands() -> Vec<TiffChunkLocation> {
@@ -45,7 +53,7 @@ fn distant_bands() -> Vec<TiffChunkLocation> {
 fn twenty_bands_gigabytes_apart_only_allocate_their_payloads() -> Result<()> {
     let locations = distant_bands();
     let mut reader = VirtualReader::default();
-    let buffer = BandBuffer::read(&locations, &mut reader, &|| false)?;
+    let buffer = read_bands(&locations, &mut reader, &|| false)?;
     assert_eq!(reader.reads.len(), 20);
     assert_eq!(buffer.groups.iter().map(Vec::len).sum::<usize>(), 20 * 16);
     for (index, location) in locations.iter().enumerate() {
@@ -63,7 +71,7 @@ fn nearby_chunks_coalesce_and_preserve_band_order_and_sparse_slots() -> Result<(
         TiffChunkLocation { offset: 1024, size: 1024 },
     ];
     let mut reader = VirtualReader::default();
-    let buffer = BandBuffer::read(&locations, &mut reader, &|| false)?;
+    let buffer = read_bands(&locations, &mut reader, &|| false)?;
     assert_eq!(reader.reads.len(), 1);
     assert_eq!(reader.reads[0], 1024..3088);
     assert_eq!(buffer.slices, [(0, 1040..2064), (0, 0..0), (0, 0..1024)]);
@@ -105,7 +113,7 @@ fn contiguous_chunks_split_at_the_group_byte_cap() -> Result<()> {
 #[test]
 fn cancelled_before_reading_does_not_touch_the_reader() {
     let mut reader = VirtualReader::default();
-    let result = BandBuffer::read(&distant_bands(), &mut reader, &|| true);
+    let result = read_bands(&distant_bands(), &mut reader, &|| true);
     assert!(matches!(result, Err(Error::Cancelled)));
     assert!(reader.reads.is_empty());
     assert_eq!(reader.position, 0);
@@ -115,7 +123,7 @@ fn cancelled_before_reading_does_not_touch_the_reader() {
 fn cancellation_between_distant_groups_stops_after_one_read() {
     let mut reader = VirtualReader::default();
     let count = Rc::clone(&reader.count);
-    let result = BandBuffer::read(&distant_bands(), &mut reader, &|| count.get() >= 1);
+    let result = read_bands(&distant_bands(), &mut reader, &|| count.get() >= 1);
     assert!(matches!(result, Err(Error::Cancelled)));
     assert_eq!(reader.reads.len(), 1);
     assert_eq!(reader.reads[0], 128..144);
@@ -129,7 +137,7 @@ fn oversized_single_chunk_reads_in_cancellable_steps() {
         offset: 128,
         size: MAX_READ_BYTES + 32,
     }];
-    let result = BandBuffer::read(&locations, &mut reader, &|| count.get() >= 1);
+    let result = read_bands(&locations, &mut reader, &|| count.get() >= 1);
     assert!(matches!(result, Err(Error::Cancelled)));
     assert_eq!(reader.reads.len(), 1);
     assert_eq!(reader.reads[0], 128..128 + MAX_READ_BYTES);
@@ -140,7 +148,7 @@ fn invalid_chunk_end_returns_error_without_reading() {
     let mut reader = VirtualReader::default();
     let locations = [TiffChunkLocation { offset: u64::MAX, size: 1 }];
     assert!(matches!(
-        BandBuffer::read(&locations, &mut reader, &|| false),
+        read_bands(&locations, &mut reader, &|| false),
         Err(Error::InvalidArgument(_))
     ));
     assert!(reader.reads.is_empty());
@@ -223,4 +231,35 @@ fn buffered_chunks_use_shared_parser_cancellation_between_band_decodes() -> Resu
     assert_eq!(checks.get(), 3);
     assert!(cog.parse_multi_band_tile_data(1..3, source, &chunks).is_err());
     Ok(())
+}
+
+#[test]
+fn budget_counts_coalesced_gaps_and_all_unaligned_sources_before_io() {
+    let mib = 1024 * 1024;
+    let locations = (0..64)
+        .map(|i| TiffChunkLocation {
+            offset: 1 + i * (mib + 32),
+            size: mib,
+        })
+        .collect::<Vec<_>>();
+    let mut reader = VirtualReader::default();
+    assert!(matches!(
+        read_bands(&locations, &mut reader, &|| false),
+        Err(Error::InvalidArgument(_))
+    ));
+    let source = TileSource::MultiBandUnaligned(vec![(locations.clone(), Default::default()), (locations, Default::default())]);
+    assert!(matches!(
+        read_buffers(&source, &(1..34), &mut reader, &|| false),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(reader.reads.is_empty());
+    assert_eq!(reader.position, 0);
+}
+
+#[test]
+fn budget_validates_last_group_against_eof_before_reading_first() {
+    let mut reader = std::io::Cursor::new([0; 256]);
+    let result = read_bands(&distant_bands(), &mut reader, &|| false);
+    assert!(matches!(result, Err(Error::IOError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof));
+    assert_eq!(reader.position(), 256);
 }

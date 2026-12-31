@@ -25,6 +25,63 @@ use std::{
 
 pub const COG_HEADER_SIZE: usize = 16 * 1024; // 16 KiB, which is usually sufficient for the COG header
 
+/// Maximum retained compressed payload per request, including coalesced gaps.
+pub const MAX_COMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum decoded pixel storage per request, including native tile scratch space.
+pub const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
+
+pub(crate) fn compressed_size(total: usize, additional: u64) -> Result<usize> {
+    usize::try_from(additional)
+        .ok()
+        .and_then(|n| total.checked_add(n))
+        .filter(|&n| n <= MAX_COMPRESSED_BYTES)
+        .ok_or_else(|| Error::InvalidArgument("TIFF compressed data exceeds 64 MiB budget".into()))
+}
+
+pub(crate) fn decoded_cells(rows: usize, cols: usize, bytes: usize, copies: usize, extra_cells: usize) -> Result<usize> {
+    rows.checked_mul(cols)
+        .filter(|&cells| {
+            cells > 0
+                && cells
+                    .checked_mul(copies)
+                    .and_then(|n| n.checked_add(extra_cells))
+                    .and_then(|n| n.checked_mul(bytes))
+                    .is_some_and(|n| n <= MAX_DECODED_BYTES)
+        })
+        .ok_or_else(|| Error::InvalidArgument("Invalid TIFF dimensions or decoded data exceeds 256 MiB budget".into()))
+}
+
+pub(crate) fn tile_cells<T>(side: u32) -> Result<usize> {
+    decoded_cells(side as usize, side as usize, size_of::<T>(), 1, 0)
+}
+
+pub(crate) fn raster_cells<T>(size: crate::RasterSize, scratch: usize) -> Result<usize> {
+    decoded_cells(size.rows.count() as usize, size.cols.count() as usize, size_of::<T>(), 1, scratch)
+}
+
+pub(crate) fn chunk_end(chunk: &TiffChunkLocation) -> Result<u64> {
+    compressed_size(0, chunk.size)?;
+    chunk
+        .offset
+        .checked_add(chunk.size)
+        .ok_or_else(|| Error::InvalidArgument("TIFF chunk range overflows u64".into()))
+}
+
+pub(crate) fn check_end(end: u64, length: u64) -> Result<()> {
+    if end > length {
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "TIFF chunk extends beyond source").into());
+    }
+    Ok(())
+}
+
+pub(crate) fn read_payload(chunk: &TiffChunkLocation, reader: &mut (impl Read + Seek)) -> Result<Vec<u8>> {
+    let end = chunk_end(chunk)?;
+    check_end(end, reader.seek(SeekFrom::End(0))?)?;
+    let mut data = vec![0; compressed_size(0, chunk.size)?];
+    read_chunk(chunk, reader, &mut data)?;
+    Ok(data)
+}
+
 // Detect if the file at the given path is a Cloud Optimized GeoTIFF (COG).
 /// Detection is done based on the presence of the Gdal Ghost Data in the TIFF header,
 pub fn file_is_cog(path: &Path) -> bool {
@@ -42,7 +99,12 @@ pub fn stream_is_cog(stream: &mut impl Read) -> bool {
 
 pub fn append_from_stream_to_buffer(buffer: &mut Vec<u8>, stream: &mut impl Read, size: usize) -> Result<()> {
     let initial_buf_len = buffer.len();
-    buffer.resize(initial_buf_len + size, 0);
+    let len = initial_buf_len
+        .checked_add(size)
+        .filter(|&n| n <= MAX_COMPRESSED_BYTES)
+        .ok_or_else(|| Error::InvalidArgument("TIFF header buffer exceeds 64 MiB".into()))?;
+    buffer.try_reserve_exact(size).map_err(|err| Error::Runtime(err.to_string()))?;
+    buffer.resize(len, 0);
 
     let mut total_bytes_read = 0;
 
@@ -104,7 +166,7 @@ impl CogHeaderReader {
 
 impl Read for CogHeaderReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.pos + buf.len() > self.buffer.len() {
+        if buf.len() > self.buffer.len() - self.pos {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 format!(
@@ -124,7 +186,7 @@ impl Read for CogHeaderReader {
 impl Seek for CogHeaderReader {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
         let seek_pos = match pos {
-            SeekFrom::Start(offset) => offset as usize,
+            SeekFrom::Start(offset) => usize::try_from(offset).map_err(|_| std::io::ErrorKind::UnexpectedEof)?,
             SeekFrom::End(_) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
@@ -132,12 +194,8 @@ impl Seek for CogHeaderReader {
                 ));
             }
             SeekFrom::Current(offset) => {
-                let new_pos = self.pos as i64 + offset;
-                if new_pos < 0 {
-                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Seek before start of buffer"));
-                }
-
-                new_pos as usize
+                let offset = isize::try_from(offset).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+                self.pos.checked_add_signed(offset).ok_or(std::io::ErrorKind::InvalidInput)?
             }
         };
 
@@ -168,9 +226,7 @@ pub fn read_chunk(cog_location: &TiffChunkLocation, reader: &mut (impl Read + Se
             cog_location.size
         )));
     }
-    if cog_location.offset.checked_add(cog_location.size).is_none() {
-        return Err(Error::InvalidArgument("TIFF chunk range overflows u64".into()));
-    }
+    chunk_end(cog_location)?;
 
     reader.seek(SeekFrom::Start(cog_location.offset))?;
     reader.read_exact(buf)?;
@@ -193,11 +249,7 @@ pub fn read_chunk_data_into_buffer<T: ArrayNum>(
         nodata,
         compression,
         predictor,
-        |chunk_loc| {
-            let mut buf = vec![0; chunk_loc.size as usize];
-            read_chunk(&chunk_loc, reader, &mut buf)?;
-            Ok(buf)
-        },
+        |chunk_loc| read_payload(&chunk_loc, reader),
         tile_data,
     )
 }
@@ -211,6 +263,8 @@ pub fn read_chunk_data_into_buffer_cb<T: ArrayNum>(
     mut read_chunk_cb: impl FnMut(TiffChunkLocation) -> Result<Vec<u8>>,
     tile_data: &mut [T],
 ) -> Result<()> {
+    decoded_cells(1, tile_data.len(), size_of::<T>(), 1, 0)?;
+    chunk_end(chunk)?;
     if chunk.is_sparse() {
         tile_data.fill(cast::option(nodata).ok_or_else(|| Error::Runtime("Invalid nodata value".into()))?);
     } else {
@@ -229,6 +283,8 @@ pub fn parse_chunk_data_into_buffer<T: ArrayNum>(
     chunk_data: &[u8],
     decoded_chunk_data: &mut [T],
 ) -> Result<()> {
+    compressed_size(0, chunk_data.len() as u64)?;
+    decoded_cells(1, decoded_chunk_data.len(), size_of::<T>(), 1, 0)?;
     match compression {
         Some(Compression::Lzw) => lzw_decompress_to::<T>(chunk_data, decoded_chunk_data)?,
         Some(Compression::Zstd) => zstd_decompress_to::<T>(chunk_data, decoded_chunk_data)?,
@@ -322,6 +378,25 @@ fn read_chunk_data_into_buffer_cb_as<T: ArrayNum>(
     Ok(())
 }
 
+/// The band is streamed one chunk at a time, so only the largest individual
+/// payload needs to fit. Check every selected range before allocating pixels.
+pub(crate) fn overview_cells<T>(overview: &TiffOverview, band: BandIndex, side: u32, file_len: Option<u64>) -> Result<usize> {
+    let cells = raster_cells::<T>(overview.raster_size, tile_cells::<T>(side)?)?;
+    let across = (overview.raster_size.cols.count() as usize).div_ceil(side as usize);
+    let down = (overview.raster_size.rows.count() as usize).div_ceil(side as usize);
+    let count = across * down;
+    let start = (band.get() - 1)
+        .checked_mul(count)
+        .ok_or_else(|| Error::InvalidArgument("TIFF band offset overflow".into()))?;
+    for chunk in overview.chunk_locations.iter().skip(start).take(count) {
+        let end = chunk_end(chunk)?;
+        if let Some(len) = file_len {
+            check_end(end, len)?;
+        }
+    }
+    Ok(cells)
+}
+
 pub fn merge_overview_into_buffer<T: ArrayNum, M: ArrayMetadata>(
     meta: &GeoTiffMetadata,
     overview: &TiffOverview,
@@ -331,7 +406,10 @@ pub fn merge_overview_into_buffer<T: ArrayNum, M: ArrayMetadata>(
     mut read_chunk_cb: impl FnMut(TiffChunkLocation) -> Result<Vec<u8>>,
 ) -> Result<M> {
     assert!(band_index.get() <= meta.band_count as usize);
-    debug_assert_eq!(buffer.len(), overview.raster_size.cell_count());
+    let scratch = tile_cells::<T>(tile_size)?;
+    if buffer.len() != overview_cells::<T>(overview, band_index, tile_size, None)? {
+        return Err(Error::InvalidArgument("TIFF overview buffer size mismatch".into()));
+    }
     let raster_size = &overview.raster_size;
     let mut geo_reference = overview.geo_reference(&meta.geo_reference)?;
     let nodata = cast::option::<T>(geo_reference.nodata()).unwrap_or(T::NODATA);
@@ -376,7 +454,7 @@ pub fn merge_overview_into_buffer<T: ArrayNum, M: ArrayMetadata>(
 
     let chunk_iter = chunks.iter().skip(band_index0 * tile_count).take(tile_count).enumerate();
 
-    let mut tile_buf = vec![nodata; tile_size as usize * tile_size as usize];
+    let mut tile_buf = vec![nodata; scratch];
     for (chunk_index, chunk_offset) in chunk_iter {
         let col_index = (chunk_index % tiles_per_row) * tile_size as usize;
         let chunk_row_index = chunk_index / tiles_per_row;
@@ -404,6 +482,7 @@ fn lerc_blob_size_limit<T>(decode_buf: &[T]) -> Result<usize> {
     pixel_data_size
         .checked_add(pixel_data_size / 3)
         .and_then(|size| size.checked_add(256))
+        .map(|size| size.min(MAX_COMPRESSED_BYTES))
         .ok_or_else(|| Error::Runtime("LERC decompression buffer size overflow".into()))
 }
 
@@ -411,7 +490,7 @@ fn read_lerc_blob(mut decoder: impl Read, size_limit: usize) -> Result<Vec<u8>> 
     let read_limit = size_limit
         .checked_add(1)
         .ok_or_else(|| Error::Runtime("LERC decompression buffer size overflow".into()))?;
-    let mut lerc_data = Vec::with_capacity(size_limit);
+    let mut lerc_data = Vec::with_capacity(read_limit);
     decoder.by_ref().take(read_limit as u64).read_to_end(&mut lerc_data)?;
     if lerc_data.len() > size_limit {
         return Err(Error::Runtime(format!(
@@ -589,6 +668,42 @@ mod tests {
             assert_eq!(georef.scale(), expected, "sample {sample}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn budget_boundaries_and_overflows_are_checked_without_allocating() -> Result<()> {
+        assert_eq!(compressed_size(MAX_COMPRESSED_BYTES - 1, 1)?, MAX_COMPRESSED_BYTES);
+        assert!(compressed_size(MAX_COMPRESSED_BYTES, 1).is_err());
+        assert!(compressed_size(1, u64::MAX).is_err());
+        assert_eq!(tile_cells::<u32>(8192)?, MAX_DECODED_BYTES / 4);
+        assert!(tile_cells::<u32>(8193).is_err());
+        assert!(tile_cells::<u64>(u32::MAX).is_err());
+        assert!(raster_cells::<u32>(crate::RasterSize::square(8192), 1).is_err());
+        let mut header = vec![1];
+        assert!(append_from_stream_to_buffer(&mut header, &mut Cursor::new([]), usize::MAX).is_err());
+        assert_eq!(header, [1]);
+        Ok(())
+    }
+
+    #[test]
+    fn budget_rejects_chunk_before_callback_and_tile_before_seek() {
+        let chunk = TiffChunkLocation {
+            offset: 1,
+            size: MAX_COMPRESSED_BYTES as u64 + 1,
+        };
+        let result = read_chunk_data_into_buffer_cb(&chunk, 1, None, None, None, |_| panic!("unexpected fetch"), &mut [0_u8]);
+        assert!(matches!(result, Err(Error::InvalidArgument(_))));
+        let mut reader = Cursor::new([1]);
+        let tiny = TiffChunkLocation { offset: 0, size: 1 };
+        assert!(crate::geotiff::tileio::read_tile_data::<u64>(&tiny, u32::MAX, None, None, None, &mut reader).is_err());
+        assert_eq!(reader.position(), 0);
+        assert!(crate::geotiff::tileio::parse_tile_data::<u64>(u32::MAX, None, None, None, None, &[1]).is_err());
+        let past_end = TiffChunkLocation {
+            offset: 123,
+            size: MAX_COMPRESSED_BYTES as u64,
+        };
+        assert!(matches!(read_payload(&past_end, &mut reader), Err(Error::IOError(err)) if err.kind() == ErrorKind::UnexpectedEof));
+        assert_eq!(reader.position(), 1);
     }
 
     #[test]

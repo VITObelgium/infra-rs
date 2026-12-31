@@ -562,7 +562,8 @@ impl WebTilesReader {
             )));
         }
 
-        let mut buffer = AlignedVecUnderConstruction::new(overview.raster_size.cell_count());
+        let cells = io::overview_cells::<T>(overview, band_index, self.cog_meta.chunk_row_length(), None)?;
+        let mut buffer = AlignedVecUnderConstruction::new(cells);
         io::merge_overview_into_buffer::<T, RasterMetadata>(
             &self.cog_meta,
             overview,
@@ -596,6 +597,25 @@ impl WebTilesReader {
         })
     }
 
+    pub(super) fn check_tile_budget(&self, source: &TileSource, bands: usize) -> Result<()> {
+        let side = self.cog_meta.chunk_row_length() as usize;
+        // Unaligned assembly retains all outputs and decodes one native tile at a time.
+        let scratch = usize::from(matches!(source, TileSource::Unaligned(_) | TileSource::MultiBandUnaligned(_)));
+        let copies = bands
+            .checked_add(scratch)
+            .ok_or_else(|| Error::InvalidArgument("TIFF tile count overflow".into()))?;
+        io::decoded_cells(side, side, usize::from(self.data_type().bytes()), copies, 0)?;
+        Ok(())
+    }
+
+    fn check_parse_budget(&self, source: &TileSource, bands: usize, chunks: &[&[u8]]) -> Result<()> {
+        self.check_tile_budget(source, bands)?;
+        chunks
+            .iter()
+            .try_fold(0, |total, chunk| io::compressed_size(total, chunk.len() as u64))?;
+        Ok(())
+    }
+
     // Version of the tiledata parsing that takes pre-fetched cog chunks as input
     // Used for contexts where only asynchronous chunk fetching is possible
     // `cog_chunks` must contain only the chunks needed to reconstruct the requested `band` for this tile:
@@ -621,6 +641,7 @@ impl WebTilesReader {
         }
 
         check_cancelled(cancelled)?;
+        self.check_parse_budget(tile_source, 1, cog_chunks)?;
         let array = match tile_source {
             TileSource::Aligned(_) | TileSource::MultiBandAligned(_) => {
                 assert_eq!(
@@ -727,6 +748,7 @@ impl WebTilesReader {
         let band_range = self.normalize_band_range(band_range)?;
         let band_start = band_range.start;
         let requested_band_count = band_range.len();
+        self.check_parse_budget(tile_source, requested_band_count, cog_chunks)?;
         let chunks_valid = match tile_source {
             TileSource::MultiBandAligned(_) => cog_chunks.len() == requested_band_count,
             TileSource::MultiBandUnaligned(band_tile_sources) => cog_chunks.len() >= band_tile_sources.len() * requested_band_count,
@@ -792,6 +814,7 @@ impl WebTilesReader {
         }
 
         if let Some(tile_source) = self.tile_source(tile) {
+            self.check_tile_budget(tile_source, 1)?;
             match tile_source {
                 TileSource::Aligned(cog_tile) => Ok(Some(tileio::read_tile_data(
                     cog_tile,
@@ -801,23 +824,6 @@ impl WebTilesReader {
                     self.cog_meta.predictor,
                     reader,
                 )?)),
-                TileSource::Unaligned(tile_sources) => {
-                    let cog_chunks: Vec<Vec<u8>> = tile_sources
-                        .iter()
-                        .map(|(cog_tile_offset, _)| -> Result<Vec<u8>> {
-                            if cog_tile_offset.is_sparse() {
-                                return Ok(vec![]);
-                            }
-
-                            let mut chunk = vec![0; cog_tile_offset.size as usize];
-                            io::read_chunk(cog_tile_offset, reader, &mut chunk)?;
-                            Ok(chunk)
-                        })
-                        .collect::<Result<_>>()?;
-
-                    let cog_chunk_refs: Vec<&[u8]> = cog_chunks.iter().map(|chunk| chunk.as_slice()).collect();
-                    Ok(Some(self.merge_tile_sources(tile_sources, &cog_chunk_refs)?))
-                }
                 TileSource::MultiBandAligned(band_locations) => {
                     let band_index = band.get() - 1; // to 0-based index
                     if band_index >= band_locations.len() {
@@ -838,28 +844,21 @@ impl WebTilesReader {
                         reader,
                     )?))
                 }
-                TileSource::MultiBandUnaligned(band_tile_sources) => {
-                    let band_index = band.get() - 1; // to 0-based index
-                    let tile_sources = band_tile_sources
-                        .iter()
-                        .map(|(band_chunks, cutout)| (band_chunks[band_index], cutout.clone()))
-                        .collect::<Vec<_>>();
-
-                    let cog_chunks: Vec<Vec<u8>> = tile_sources
-                        .iter()
-                        .map(|(cog_tile_offset, _)| -> Result<Vec<u8>> {
-                            if cog_tile_offset.is_sparse() {
-                                return Ok(vec![]);
-                            }
-
-                            let mut chunk = vec![0; cog_tile_offset.size as usize];
-                            io::read_chunk(cog_tile_offset, reader, &mut chunk)?;
-                            Ok(chunk)
-                        })
-                        .collect::<Result<_>>()?;
-
-                    let cog_chunk_refs: Vec<&[u8]> = cog_chunks.iter().map(|chunk| chunk.as_slice()).collect();
-                    Ok(Some(self.merge_tile_sources(&tile_sources, &cog_chunk_refs)?))
+                TileSource::Unaligned(_) | TileSource::MultiBandUnaligned(_) => {
+                    let bands = self.normalize_band_range(band.get()..=band.get())?;
+                    let buffers = super::tileio::read_buffers(tile_source, &bands, reader, &|| false)?;
+                    let chunks = buffers.iter().flat_map(super::tileio::BandBuffer::chunks).collect::<Vec<_>>();
+                    match tile_source {
+                        TileSource::Unaligned(sources) => Ok(Some(self.merge_tile_sources(sources, &chunks)?)),
+                        TileSource::MultiBandUnaligned(items) => {
+                            let sources = items
+                                .iter()
+                                .map(|(locations, cutout)| (locations[band.get() - 1], cutout.clone()))
+                                .collect::<Vec<_>>();
+                            Ok(Some(self.merge_tile_sources(&sources, &chunks)?))
+                        }
+                        _ => unreachable!(),
+                    }
                 }
             }
         } else {
@@ -1275,6 +1274,83 @@ mod mapping_tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn budget_overview_checks_scratch_and_selected_payload_before_fetch() -> Result<()> {
+        let reader = WebTilesReader::new(mapping_metadata(256, 2, false)?)?;
+        let mut overview = reader.cog_metadata().overviews[0].clone();
+        overview.chunk_locations[0].size = u64::MAX;
+        assert!(matches!(
+            reader.read_overview(&overview, FIRST_BAND, |_| panic!("unexpected fetch")),
+            Err(Error::InvalidArgument(_))
+        ));
+        let band = BandIndex::new(2).unwrap();
+        reader.read_overview(&overview, band, |_| Ok(vec![0; 256 * 256]))?;
+        overview.raster_size = RasterSize::square(16384);
+        assert!(
+            matches!(reader.read_overview(&overview, FIRST_BAND, |_| panic!("unexpected fetch")), Err(Error::InvalidArgument(msg)) if msg.contains("decoded"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn budget_many_modest_bands_includes_sparse_outputs_and_unaligned_scratch() -> Result<()> {
+        for (bands, unaligned) in [(257, false), (256, true)] {
+            let reader = WebTilesReader::new(mapping_metadata(1024, bands, unaligned)?)?;
+            let tile = reader.zoom_level_tile_sources(2).unwrap().keys().next().unwrap();
+            let source = reader.tile_source(tile).unwrap();
+            let chunks = vec![&[][..]; bands as usize];
+            assert!(
+                matches!(reader.parse_multi_band_tile_data(.., source, &chunks), Err(Error::InvalidArgument(msg)) if msg.contains("decoded"))
+            );
+            assert!(
+                matches!(reader.read_multi_band_tile_data(tile, 1..bands as usize + 1, &mut FailedSeek), Err(Error::InvalidArgument(msg)) if msg.contains("decoded"))
+            );
+            reader.check_tile_budget(source, bands as usize - 1)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn budget_prefetched_and_streamed_bands_reject_aggregate_compressed_bytes() -> Result<()> {
+        let mut meta = mapping_metadata(256, 65, false)?;
+        for (i, location) in meta.overviews[0].chunk_locations.iter_mut().enumerate() {
+            location.offset = 1 + (i as u64) * 1024 * 1024;
+            location.size = 1024 * 1024;
+        }
+        let reader = WebTilesReader::new(meta)?;
+        let tile = reader.zoom_level_tile_sources(2).unwrap().keys().next().unwrap();
+        let source = reader.tile_source(tile).unwrap();
+        let payload = vec![0; 1024 * 1024];
+        let chunks = vec![payload.as_slice(); 65];
+        assert!(
+            matches!(reader.parse_multi_band_tile_data(.., source, &chunks), Err(Error::InvalidArgument(msg)) if msg.contains("compressed"))
+        );
+        assert!(
+            matches!(reader.read_multi_band_tile_data(tile, 1..66, &mut FailedSeek), Err(Error::InvalidArgument(msg)) if msg.contains("compressed"))
+        );
+        assert!(matches!(
+            reader.read_multi_band_tile_data(tile, 2..3, &mut FailedSeek),
+            Err(Error::IOError(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn budget_single_band_unaligned_rejects_combined_native_payloads() -> Result<()> {
+        let mut reader = WebTilesReader::new(mapping_metadata(128, 1, true)?)?;
+        let tile = *reader.zoom_level_tile_sources(2).unwrap().keys().next().unwrap();
+        let location = TiffChunkLocation {
+            offset: 1,
+            size: 33 * 1024 * 1024,
+        };
+        let source = TileSource::Unaligned(vec![(location, CutOut::default()); 2]);
+        reader.web_tiles.zoom_levels[2].tiles.insert(tile, source);
+        assert!(
+            matches!(reader.read_tile_data_as::<u8>(&tile, FIRST_BAND, &mut FailedSeek), Err(Error::InvalidArgument(msg)) if msg.contains("compressed"))
+        );
         Ok(())
     }
 

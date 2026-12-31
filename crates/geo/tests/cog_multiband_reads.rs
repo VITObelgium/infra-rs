@@ -12,6 +12,7 @@ struct CountingReader {
     cursor: Cursor<Vec<u8>>,
     reads: usize,
     seeks: usize,
+    length_probes: usize,
     last_start: u64,
 }
 
@@ -26,6 +27,9 @@ impl Read for CountingReader {
 impl Seek for CountingReader {
     fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
         self.seeks += 1;
+        if position == SeekFrom::End(0) {
+            self.length_probes += 1;
+        }
         self.cursor.seek(position)
     }
 }
@@ -39,6 +43,7 @@ fn fixture() -> Result<(GeoTiffMetadata, CountingReader)> {
             cursor: Cursor::new(std::fs::read(path)?),
             reads: 0,
             seeks: 0,
+            length_probes: 0,
             last_start: 0,
         },
     ))
@@ -67,10 +72,12 @@ fn assert_batched_reads(zoom: i32) -> Result<()> {
     for bands in [1..4, 2..4, 2..3] {
         input.reads = 0;
         input.seeks = 0;
+        input.length_probes = 0;
         let arrays = cog.read_multi_band_tile_data(tile, bands.clone(), &mut input)?.unwrap();
         assert_eq!(arrays.len(), bands.len());
         assert_eq!(input.reads, contributing_reads(source, &bands));
-        assert_eq!(input.seeks, input.reads);
+        assert_eq!(input.length_probes, usize::from(input.reads > 0));
+        assert_eq!(input.seeks, input.reads + input.length_probes);
         assert_matches_single_band_reads(&cog, tile, bands, arrays, &mut input)?;
     }
     Ok(())

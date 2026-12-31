@@ -69,45 +69,24 @@ impl GeoTiffMetadata {
     pub fn from_file(path: &Path) -> Result<Self> {
         let mut file_reader = File::open(path)?;
 
-        let mut buffer = Vec::with_capacity(io::COG_HEADER_SIZE);
-        io::append_from_stream_to_buffer(&mut buffer, &mut file_reader, io::COG_HEADER_SIZE)?;
-        let ghost_data = GdalGhostData::from_tiff_header_buffer(&buffer);
-        file_reader.seek(std::io::SeekFrom::Start(0))?;
-
-        let mut cog_buffer_reader = CogHeaderReader::from_stream(&mut file_reader, io::COG_HEADER_SIZE)?;
-        if ghost_data.as_ref().is_some_and(|ghost| ghost.is_cog()) {
-            cog_buffer_reader.seek(std::io::SeekFrom::Start(0))?;
-
-            // This is a COG, try to read the tiff metadata with as litte io calls as possible by using the `CogHeaderReader`.
-            // This errors however if a read occurs that is larger than the default header size.
-            // In that case we will increase the buffer size until we can read the header successfully.
-
-            loop {
-                let res = decoder::parse_geotiff_metadata(&mut cog_buffer_reader);
-
-                match res {
-                    Err(Error::IOError(io_err) | Error::TiffError(tiff::TiffError::IoError(io_err)))
-                        if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
-                    {
-                        // If the error is an EOF, we need more data to parse the header
-                        let previous_size = cog_buffer_reader.cog_header().len();
-                        cog_buffer_reader.increase_buffer_size(&mut file_reader)?;
-                        if cog_buffer_reader.cog_header().len() == previous_size {
-                            return Err(Error::IOError(io_err));
-                        }
-                        log::debug!("Cog header dit not fit in default header size, retry with increased buffer size");
-                    }
-                    Ok(mut meta) => {
-                        meta.gdal_ghost_data = ghost_data;
-                        return Ok(meta);
-                    }
-                    Err(e) => return Err(e),
+        let mut header = CogHeaderReader::from_stream(&mut file_reader, io::COG_HEADER_SIZE)?;
+        let ghost = GdalGhostData::from_tiff_header_buffer(header.cog_header()).filter(GdalGhostData::is_cog);
+        // A distant tag (even in a sparse file) must not force us to retain the intervening bytes.
+        if ghost.is_some() {
+            match decoder::parse_geotiff_metadata(&mut header) {
+                Ok(mut meta) => {
+                    meta.gdal_ghost_data = ghost;
+                    return Ok(meta);
                 }
+                Err(Error::IOError(err) | Error::TiffError(tiff::TiffError::IoError(err)))
+                    if err.kind() == std::io::ErrorKind::UnexpectedEof => {}
+                Err(err) => return Err(err),
             }
-        } else {
-            file_reader.seek(std::io::SeekFrom::Start(0))?;
-            decoder::parse_geotiff_metadata(&mut file_reader)
         }
+        file_reader.rewind()?;
+        let mut meta = decoder::parse_geotiff_metadata(file_reader)?;
+        meta.gdal_ghost_data = ghost;
+        Ok(meta)
     }
 
     pub fn from_buffer(buf: Vec<u8>) -> std::result::Result<Self, ParseFromBufferError> {

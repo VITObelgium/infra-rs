@@ -841,10 +841,10 @@ fn copy_payload(writer: &mut impl Write, block: &PlannedBlock, source: &mut File
 }
 
 fn read_source_payload(location: &TiffChunkLocation, source: &mut File, payload: &mut Vec<u8>) -> Result<()> {
-    let size = usize::try_from(location.size).map_err(|_| Error::Runtime("Tile payload size exceeds addressable memory".into()))?;
+    let size = io::compressed_size(0, location.size)?;
     payload.clear();
     payload
-        .try_reserve(size)
+        .try_reserve_exact(size)
         .map_err(|error| Error::Runtime(format!("Cannot buffer tile payload: {error}")))?;
     payload.resize(size, 0);
     io::read_chunk(location, source, payload)?;

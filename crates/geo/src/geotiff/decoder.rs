@@ -17,7 +17,7 @@ use crate::{
 use super::ProjectionInfo;
 
 pub fn parse_geotiff_metadata<R: Read + Seek>(stream: R) -> Result<GeoTiffMetadata> {
-    let mut decoder = Decoder::new(stream)?.with_limits(tiff::decoder::Limits::unlimited());
+    let mut decoder = Decoder::new(stream)?;
     parse_cog_header(&mut decoder)
 }
 
@@ -57,6 +57,9 @@ fn optional_ascii<R: Read + Seek>(decoder: &mut Decoder<R>, tag: Tag) -> Result<
 
     // The library's string getter truncates at internal NULs and rejects inline
     // UTF-8. Read the counted value and remove only its required final terminator.
+    if entry.count() > 16 * 1024 * 1024 {
+        return Err(Error::InvalidArgument("TIFF ASCII tag exceeds 16 MiB".into()));
+    }
     let mut value = tiff::tags::ValueBuffer::empty(Type::ASCII);
     decoder
         .image_ifd()
@@ -758,6 +761,23 @@ mod tests {
             })?;
             assert!(parse_geotiff_metadata(Cursor::new(bytes)).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn budget_sparse_file_seeks_to_distant_nodata_and_preserves_ghost() -> Result<()> {
+        let offset = 1_u32 << 30;
+        let header = test_tiff(1, |_, directory| {
+            insert_entry(directory, Tag::GdalNodata, Entry::new(Type::ASCII, 6, offset.to_ne_bytes()));
+            Ok(())
+        })?;
+        let mut file = tempfile::NamedTempFile::new()?;
+        file.write_all(&header)?;
+        file.seek(std::io::SeekFrom::Start(u64::from(offset)))?;
+        file.write_all(b"-9999\0")?;
+        let meta = GeoTiffMetadata::from_file(file.path())?;
+        assert_eq!(meta.geo_reference.nodata(), Some(-9999.0));
+        assert!(meta.gdal_ghost_data.is_some_and(|ghost| ghost.is_cog()));
         Ok(())
     }
 

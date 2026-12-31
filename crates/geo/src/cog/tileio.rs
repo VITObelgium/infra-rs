@@ -5,6 +5,7 @@ use std::{
 
 use super::webtiles::check_cancelled;
 use super::{TileSource, WebTilesReader};
+use crate::geotiff::io;
 use crate::{AnyDenseArray, Error, Result, Tile, geotiff::TiffChunkLocation};
 
 #[cfg(test)]
@@ -51,10 +52,7 @@ fn read_groups(locations: &[TiffChunkLocation]) -> Result<Vec<ReadGroup>> {
     present.sort_unstable_by_key(|(_, location)| location.offset);
     let mut groups: Vec<ReadGroup> = Vec::new();
     for (index, location) in present {
-        let end = location
-            .offset
-            .checked_add(location.size)
-            .ok_or_else(|| Error::InvalidArgument("Multiband chunk range overflows u64".into()))?;
+        let end = io::chunk_end(location)?;
         let range = location.offset..end;
         if !groups.last().is_some_and(|group| group.can_merge(&range)) {
             groups.push(ReadGroup {
@@ -71,18 +69,18 @@ fn read_groups(locations: &[TiffChunkLocation]) -> Result<Vec<ReadGroup>> {
 }
 
 /// Compressed payloads for one native tile, without unbounded inter-band gaps.
-struct BandBuffer {
+pub(super) struct BandBuffer {
     groups: Vec<Vec<u8>>,
     slices: Vec<(usize, Range<usize>)>,
 }
 
 impl BandBuffer {
-    fn read(locations: &[TiffChunkLocation], reader: &mut (impl Read + Seek), cancelled: &impl Fn() -> bool) -> Result<Self> {
+    fn read(count: usize, groups: Vec<ReadGroup>, reader: &mut (impl Read + Seek), cancelled: &impl Fn() -> bool) -> Result<Self> {
         let mut buffer = Self {
             groups: Vec::new(),
-            slices: vec![(0, 0..0); locations.len()],
+            slices: vec![(0, 0..0); count],
         };
-        for group in read_groups(locations)? {
+        for group in groups {
             check_cancelled(cancelled)?;
             let data = read_group(&group.range, reader, cancelled)?;
             let index = buffer.groups.len();
@@ -94,7 +92,7 @@ impl BandBuffer {
         Ok(buffer)
     }
 
-    fn chunks(&self) -> impl Iterator<Item = &[u8]> {
+    pub(super) fn chunks(&self) -> impl Iterator<Item = &[u8]> {
         (0..self.slices.len()).map(|band| self.chunk(band))
     }
 
@@ -122,20 +120,51 @@ fn read_group(range: &Range<u64>, reader: &mut (impl Read + Seek), cancelled: &i
     Ok(data)
 }
 
-fn read_buffers(
+pub(super) fn read_buffers(
     source: &TileSource,
     bands: &Range<usize>,
     reader: &mut (impl Read + Seek),
     cancelled: &impl Fn() -> bool,
 ) -> Result<Vec<BandBuffer>> {
     let selected = bands.start - 1..bands.end - 1;
-    let mut read = |locations: &[TiffChunkLocation]| BandBuffer::read(locations, reader, cancelled);
+    let mut plans = Vec::new();
+    let mut retained = 0;
+    let mut payload = 0;
+    let mut end = 0;
+    // Plan the entire request first. Gaps consume storage; overlapping ranges
+    // can also yield more logical chunk bytes than the groups actually hold.
+    let mut plan = |locations: &[TiffChunkLocation]| -> Result<()> {
+        check_cancelled(cancelled)?;
+        let groups = read_groups(locations)?;
+        for group in &groups {
+            retained = io::compressed_size(retained, group.range.end - group.range.start)?;
+            payload = io::compressed_size(payload, group.payload_bytes)?;
+            end = end.max(group.range.end);
+        }
+        plans.push((locations.len(), groups));
+        Ok(())
+    };
     match source {
-        TileSource::Aligned(location) => Ok(vec![read(std::slice::from_ref(location))?]),
-        TileSource::Unaligned(items) => items.iter().map(|(location, _)| read(std::slice::from_ref(location))).collect(),
-        TileSource::MultiBandAligned(locations) => Ok(vec![read(&locations[selected])?]),
-        TileSource::MultiBandUnaligned(items) => items.iter().map(|(locations, _)| read(&locations[selected.clone()])).collect(),
+        TileSource::Aligned(location) => plan(std::slice::from_ref(location))?,
+        TileSource::Unaligned(items) => {
+            for (location, _) in items {
+                plan(std::slice::from_ref(location))?;
+            }
+        }
+        TileSource::MultiBandAligned(locations) => plan(&locations[selected])?,
+        TileSource::MultiBandUnaligned(items) => {
+            for (locations, _) in items {
+                plan(&locations[selected.clone()])?;
+            }
+        }
     }
+    if end != 0 {
+        io::check_end(end, reader.seek(SeekFrom::End(0))?)?;
+    }
+    plans
+        .into_iter()
+        .map(|(count, groups)| BandBuffer::read(count, groups, reader, cancelled))
+        .collect()
 }
 
 impl WebTilesReader {
@@ -145,6 +174,9 @@ impl WebTilesReader {
     /// span across distant BAND-interleaved payloads. Coalesced groups are at most
     /// 8 MiB, gaps at most 64 KiB and span at most twice requested payload bytes.
     /// An individually larger chunk is isolated and read in at most 8 MiB steps.
+    /// Both retained spans and logical payloads are limited to 64 MiB per request.
+    /// Decoded pixels (including one scratch tile for unaligned reads) are limited
+    /// to 256 MiB. Nonempty reads require a reader supporting `SeekFrom::End(0)`.
     /// Sparse bands require no reads and return nodata arrays. Returns `None`
     /// outside the native tile index (including zooms without native overviews).
     /// Decoding and tile assembly use the same parser as asynchronous/WASM reads.
@@ -180,6 +212,7 @@ impl WebTilesReader {
         check_cancelled(&cancelled)?;
         let bands = self.normalize_band_range(bands)?;
         let Some(source) = self.tile_source(tile) else { return Ok(None) };
+        self.check_tile_budget(source, bands.len())?;
         let buffers = read_buffers(source, &bands, reader, &cancelled)?;
         let chunks = buffers.iter().flat_map(BandBuffer::chunks).collect::<Vec<_>>();
         let arrays = match source {

@@ -121,6 +121,7 @@ pub fn merge_tile_chunks_into_buffer<T: ArrayNum>(
     tiff_file: &mut (impl Read + Seek),
     buffer: &mut [T],
 ) -> Result<()> {
+    io::raster_cells::<T>(geo_reference.raster_size(), io::tile_cells::<T>(tile_size)?)?;
     let nodata = geo_reference.nodata();
 
     for (cog_location, cutout) in tile_sources {
@@ -166,7 +167,8 @@ pub fn merge_strip_chunks_into_buffer<T: ArrayNum>(
 ) -> Result<()> {
     let mut strip_buffer = Vec::new();
     for (chunk_location, size, cutout) in strips {
-        strip_buffer.resize(size.cell_count(), T::zero());
+        let cells = io::raster_cells::<T>(size, buffer.len())?;
+        strip_buffer.resize(cells, T::zero());
         io::read_chunk_data_into_buffer(
             &chunk_location,
             size.cols.count() as u32,

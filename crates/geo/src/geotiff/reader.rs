@@ -136,7 +136,8 @@ impl GeoTiffReader {
         tile_size: u32,
     ) -> Result<DenseArray<T, M>> {
         let nodata = cast::option::<T>(self.geo_ref().nodata()).unwrap_or(T::NODATA);
-        let mut data = allocate::aligned_vec_filled_with(nodata, overview.raster_size.cell_count());
+        let cells = io::overview_cells::<T>(overview, band_index, tile_size, Some(self.tiff_file.metadata()?.len()))?;
+        let mut data = allocate::aligned_vec_filled_with(nodata, cells);
         let georef = Self::read_tiled_raster_band_into_buffer(&self.meta, overview, band_index, tile_size, &mut self.tiff_file, &mut data)?;
         DenseArray::new_init_nodata(M::with_geo_reference(georef), data)
     }
@@ -150,9 +151,7 @@ impl GeoTiffReader {
         buffer: &mut [T],
     ) -> Result<M> {
         io::merge_overview_into_buffer(meta, overview, band_index, tile_size, buffer, |chunk| {
-            let mut buf = vec![0; chunk.size as usize];
-            io::read_chunk(&chunk, tiff_file, &mut buf)?;
-            Ok(buf)
+            io::read_payload(&chunk, tiff_file)
         })
     }
 
@@ -162,8 +161,13 @@ impl GeoTiffReader {
         overview: &TiffOverview,
         rows_per_strip: u32,
     ) -> Result<DenseArray<T, M>> {
-        let raster_size = overview.raster_size;
-        let mut data = allocate::AlignedVecUnderConstruction::new(raster_size.cell_count());
+        let chunks = overview.band_chunks(&self.meta, band_index)?;
+        let cells = io::raster_cells::<T>(overview.raster_size, 0)?;
+        let length = self.tiff_file.metadata()?.len();
+        for chunk in chunks {
+            io::check_end(io::chunk_end(chunk)?, length)?;
+        }
+        let mut data = allocate::AlignedVecUnderConstruction::new(cells);
         let georef =
             self.read_striped_raster_band_into_buffer::<T, M>(band_index, overview, rows_per_strip, unsafe { data.as_slice_mut() })?;
         DenseArray::new_init_nodata(georef, unsafe { data.assume_init() })
@@ -178,7 +182,11 @@ impl GeoTiffReader {
     ) -> Result<M> {
         let chunks = overview.band_chunks(&self.meta, band_index)?;
         let geo_ref = overview.geo_reference(&self.meta.geo_reference)?;
-        let strip_size = geo_ref.columns().count() as usize * rows_per_strip as usize;
+        if buffer.len() != io::raster_cells::<T>(overview.raster_size, 0)? {
+            return Err(Error::InvalidArgument("TIFF strip buffer size mismatch".into()));
+        }
+        let rows = (rows_per_strip as usize).min(geo_ref.rows().count() as usize);
+        let strip_size = io::decoded_cells(rows, geo_ref.columns().count() as usize, size_of::<T>(), 1, 0)?;
         for (stripe_offset, stripe_buf) in chunks.iter().zip(buffer.chunks_mut(strip_size)) {
             Self::read_chunk_data_into_buffer_as(
                 &self.meta,
@@ -300,6 +308,9 @@ impl GeoTiffReader {
         let nodata = MaybeUninit::new(meta.geo_reference.nodata().and_then(NumCast::from).unwrap_or(T::NODATA));
 
         if let Some(overview) = meta.overviews.get(overview_index) {
+            if buffer.len() != io::raster_cells::<T>(extent.raster_size(), 0)? {
+                return Err(Error::InvalidArgument("TIFF window buffer size mismatch".into()));
+            }
             let chunks = overview.band_chunks(meta, band_index)?;
             let grid = overview.geo_reference(&meta.geo_reference)?;
             let intersection = intersect_georeference(&grid, extent)?;
