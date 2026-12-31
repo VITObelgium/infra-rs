@@ -195,7 +195,7 @@ impl RasterIO {
     /// Returns the georeference information and the data buffer.
     pub fn read_raster_band<T: ArrayNum>(&mut self, band_index: usize) -> Result<(GeoReference, AlignedVec<T>)> {
         let raster_size = self.io.raster_size()?;
-        let mut dst_data = AlignedVecUnderConstruction::<T>::new(raster_size.cell_count());
+        let mut dst_data = AlignedVecUnderConstruction::<T>::new(raster_size.checked_buffer_len(size_of::<T>())? / size_of::<T>());
 
         let georef = self.read_raster_band_into_byte_buffer(band_index, T::TYPE, dst_data.as_uninit_byte_slice_mut())?;
         Ok((georef, unsafe { dst_data.assume_init() }))
@@ -210,7 +210,7 @@ impl RasterIO {
         band_index: usize,
         region: &GeoReference,
     ) -> Result<(GeoReference, AlignedVec<T>)> {
-        let mut dst_data = AlignedVecUnderConstruction::<T>::new(region.raster_size().cell_count());
+        let mut dst_data = AlignedVecUnderConstruction::<T>::new(region.raster_size().checked_buffer_len(size_of::<T>())? / size_of::<T>());
         let georef = self.read_raster_band_region_into_byte_buffer(band_index, region, T::TYPE, dst_data.as_uninit_byte_slice_mut())?;
         Ok((georef, unsafe { dst_data.assume_init() }))
     }
@@ -247,6 +247,9 @@ impl RasterIO {
         data_type: ArrayDataType,
         buffer: &mut [MaybeUninit<u8>],
     ) -> Result<GeoReference> {
+        if buffer.len() != self.io.raster_size()?.checked_buffer_len(data_type.bytes() as usize)? {
+            return Err(Error::InvalidArgument("Incorrect raster buffer length".into()));
+        }
         let src_data_type = self.data_type(band_index)?;
 
         if src_data_type == data_type {
@@ -254,7 +257,7 @@ impl RasterIO {
             self.io.read_band_into_byte_buffer(band_index, data_type, buffer)
         } else {
             // First read into a temporary buffer of the native data type
-            let buffer_size = buffer.len() / data_type.bytes() as usize * src_data_type.bytes() as usize;
+            let buffer_size = self.io.raster_size()?.checked_buffer_len(src_data_type.bytes() as usize)?;
             let mut tmp_buf = AlignedVecUnderConstruction::<u8>::new(buffer_size);
             let georef = self
                 .io
@@ -285,12 +288,15 @@ impl RasterIO {
         data_type: ArrayDataType,
         buffer: &mut [MaybeUninit<u8>],
     ) -> Result<GeoReference> {
+        if buffer.len() != bounds.size().checked_buffer_len(data_type.bytes() as usize)? {
+            return Err(Error::InvalidArgument("Incorrect raster buffer length".into()));
+        }
         let src_data_type = self.data_type(band_index)?;
         if src_data_type == data_type {
             self.io.read_band_region_into_byte_buffer(band_index, bounds, src_data_type, buffer)
         } else {
             // First read into a temporary buffer of the native data type
-            let mut tmp_buf = AlignedVecUnderConstruction::<u8>::new(bounds.size().cell_count() * src_data_type.bytes() as usize);
+            let mut tmp_buf = AlignedVecUnderConstruction::<u8>::new(bounds.size().checked_buffer_len(src_data_type.bytes() as usize)?);
             let georef = self
                 .io
                 .read_band_region_into_byte_buffer(band_index, bounds, src_data_type, tmp_buf.as_uninit_slice_mut())?;

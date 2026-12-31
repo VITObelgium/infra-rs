@@ -31,6 +31,16 @@ impl RasterSize {
         self.rows * self.cols
     }
 
+    pub(crate) fn checked_buffer_len(self, bytes_per_cell: usize) -> crate::Result<usize> {
+        let invalid = || crate::Error::InvalidArgument(format!("Invalid raster buffer size: {self} at {bytes_per_cell} bytes per cell"));
+        let rows = usize::try_from(self.rows.count()).map_err(|_| invalid())?;
+        let cols = usize::try_from(self.cols.count()).map_err(|_| invalid())?;
+        rows.checked_mul(cols)
+            .and_then(|cells| cells.checked_mul(bytes_per_cell))
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .ok_or_else(invalid)
+    }
+
     pub fn max_dimension(&self) -> i32 {
         self.rows.count().max(self.cols.count())
     }

@@ -48,7 +48,9 @@ impl GdalRasterIO {
         let data_type = T::TYPE;
         let meta = self.georeference(band_index)?;
 
-        assert_eq!(dst_data.len(), meta.raster_size().cell_count());
+        if size_of_val(dst_data) != meta.raster_size().checked_buffer_len(size_of::<T>())? {
+            return Err(Error::InvalidArgument("Incorrect GDAL band buffer length".into()));
+        }
         check_if_metadata_fits(meta.nodata(), self.data_type(band_index)?, data_type)?;
 
         let cut_out = CutOut {
@@ -76,6 +78,7 @@ impl GdalRasterIO {
     ) -> Result<GeoReference> {
         let data_type = T::TYPE;
         let meta = self.georeference(band_index)?;
+        let expected_buffer_size = region.raster_size().checked_buffer_len(size_of::<T>())? / size_of::<T>();
         let cut_out = intersect_georeference(&meta, region)?;
 
         // Error if the requeated data type can not hold the nodata value of the raster
@@ -91,7 +94,6 @@ impl GdalRasterIO {
             dst_meta.set_nodata(Some(NumCast::from(data_type.default_nodata_value()).unwrap_or(-9999.0)));
         }
 
-        let expected_buffer_size = dst_meta.rows() * dst_meta.columns();
         if dst_data.len() != expected_buffer_size {
             return Err(Error::InvalidArgument(format!(
                 "Invalid data buffer provided: incorrect size (got {} pixels but should be {expected_buffer_size} pixels)",
@@ -613,6 +615,35 @@ fn window_bytes(cut: &CutOut, source: (usize, usize), stride: i32, bytes: usize,
 #[cfg(test)]
 mod window_tests {
     use super::*;
+
+    #[test]
+    fn large_windows_include_the_last_pixel() {
+        for side in [46_341, 50_000] {
+            let n = side as usize;
+            let len = n * n;
+            let full = CutOut {
+                rows: side,
+                cols: side,
+                ..Default::default()
+            };
+            assert_eq!(window_bytes(&full, (n, n), side, 1, len), Some(0..len));
+            let last = CutOut {
+                rows: 1,
+                cols: 1,
+                dst_row_offset: side - 1,
+                dst_col_offset: side - 1,
+                ..Default::default()
+            };
+            assert_eq!(window_bytes(&last, (n, n), side, 1, len), Some(len - 1..len));
+            assert_eq!(window_bytes(&last, (n, n), side, 1, len - 1), None);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_buffer_dimensions() {
+        assert!(RasterSize::with_rows_cols(Rows(-1), Columns(0)).checked_buffer_len(1).is_err());
+        assert!(RasterSize::square(i32::MAX).checked_buffer_len(8).is_err());
+    }
 
     #[test]
     fn bounds_include_final_strided_row() {
