@@ -16,7 +16,7 @@ use std::{
 
 use crate::{LatLonBounds, RasterSize, Tile, crs};
 
-use inf::allocate::AlignedVecUnderConstruction;
+use inf::allocate;
 
 pub(super) fn check_cancelled(cancelled: &impl Fn() -> bool) -> Result<()> {
     if cancelled() { Err(Error::Cancelled) } else { Ok(()) }
@@ -562,19 +562,19 @@ impl WebTilesReader {
             )));
         }
 
-        let mut buffer = AlignedVecUnderConstruction::new(overview.raster_size.cell_count());
+        let mut buffer = allocate::aligned_vec_filled_with(T::NODATA, overview.raster_size.cell_count());
         io::merge_overview_into_buffer::<T, RasterMetadata>(
             &self.cog_meta,
             overview,
             band_index,
             self.cog_meta.chunk_row_length(),
-            unsafe { buffer.as_slice_mut() },
+            &mut buffer,
             chunk_cb,
         )?;
 
         DenseArray::<T>::new_init_nodata(
             RasterMetadata::sized_with_nodata(overview.raster_size, self.cog_meta.geo_reference.nodata()),
-            unsafe { buffer.assume_init() },
+            buffer,
         )
     }
 

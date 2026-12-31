@@ -3,7 +3,7 @@
 /// Clients should use higher-level functions in `cog` module for reading COGs.
 use std::io::{Read, Seek};
 
-use inf::allocate::{self, AlignedVecUnderConstruction};
+use inf::allocate;
 
 use crate::{
     Array as _, ArrayInterop as _, ArrayMetadata as _, ArrayNum, Cell, Columns, DenseArray, RasterMetadata, RasterSize, RasterWindow,
@@ -42,13 +42,11 @@ pub fn parse_tile_data<T: ArrayNum>(
 ) -> Result<DenseArray<T>> {
     let raster_size = RasterSize::square(tile_size as i32);
     let mut meta = RasterMetadata::sized_with_nodata(raster_size, nodata);
-    let mut tile_data = AlignedVecUnderConstruction::new(raster_size.cell_count());
+    let mut tile_data = allocate::aligned_vec_filled_with(T::NODATA, raster_size.cell_count());
 
-    parse_tile_data_into_slice(tile_size, nodata, compression, predictor, chunk_data, unsafe {
-        tile_data.as_slice_mut()
-    })?;
+    parse_tile_data_into_slice(tile_size, nodata, compression, predictor, chunk_data, &mut tile_data)?;
 
-    let mut arr = DenseArray::<T>::new_init_nodata(meta, unsafe { tile_data.assume_init() })?;
+    let mut arr = DenseArray::<T>::new_init_nodata(meta, tile_data)?;
     if let Some(cutout) = cutout {
         let size = RasterSize::with_rows_cols(Rows(cutout.rows), Columns(cutout.cols));
         let window = RasterWindow::new(Cell::from_row_col(cutout.src_row_offset, cutout.src_col_offset), size);

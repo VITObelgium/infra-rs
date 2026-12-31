@@ -8,7 +8,7 @@ use crate::{
 use inf::{allocate, cast};
 use num::NumCast;
 
-use crate::{Error, Result, raster};
+use crate::{Error, Result};
 use std::{fs::File, mem::MaybeUninit, ops::Range, path::Path};
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
@@ -50,6 +50,17 @@ pub enum ChunkDataLayout {
 pub struct GeoTiffReader {
     meta: GeoTiffMetadata,
     tiff_file: File,
+}
+
+fn validate_strips(size: RasterSize, rows_per_strip: u32, count: usize) -> Result<()> {
+    if rows_per_strip == 0
+        || size.rows.count() <= 0
+        || size.cols.count() <= 0
+        || (size.rows.count() as usize).div_ceil(rows_per_strip as usize) != count
+    {
+        return Err(Error::Runtime("Invalid GeoTIFF strip count or dimensions".into()));
+    }
+    Ok(())
 }
 
 impl GeoTiffReader {
@@ -106,10 +117,9 @@ impl GeoTiffReader {
         rows_per_strip: u32,
     ) -> Result<DenseArray<T, M>> {
         let raster_size = self.meta.geo_reference.raster_size();
-        let mut data = allocate::AlignedVecUnderConstruction::new(raster_size.cell_count());
-        let georef =
-            self.read_striped_raster_band_into_buffer::<T, M>(band_index, chunks, rows_per_strip, unsafe { data.as_slice_mut() })?;
-        DenseArray::new_init_nodata(georef, unsafe { data.assume_init() })
+        let mut data = allocate::aligned_vec_filled_with(T::NODATA, raster_size.cell_count());
+        let georef = self.read_striped_raster_band_into_buffer::<T, M>(band_index, chunks, rows_per_strip, &mut data)?;
+        DenseArray::new_init_nodata(georef, data)
     }
 
     fn read_striped_raster_band_into_buffer<T: ArrayNum, M: ArrayMetadata>(
@@ -127,7 +137,13 @@ impl GeoTiffReader {
         }
 
         let geo_ref = self.meta.geo_reference.clone();
-        let strip_size = geo_ref.columns().count() as usize * rows_per_strip as usize;
+        validate_strips(geo_ref.raster_size(), rows_per_strip, chunks.len())?;
+        if buffer.len() != geo_ref.raster_size().cell_count() {
+            return Err(Error::InvalidArgument("Incorrect strip buffer length".into()));
+        }
+        let strip_size = (geo_ref.columns().count() as usize)
+            .checked_mul(rows_per_strip as usize)
+            .ok_or_else(|| Error::Runtime("Strip size overflow".into()))?;
         for (stripe_offset, stripe_buf) in chunks.iter().zip(buffer.chunks_mut(strip_size)) {
             Self::read_chunk_data_into_buffer_as(&self.meta, stripe_offset, &mut self.tiff_file, stripe_buf)?;
         }
@@ -197,8 +213,13 @@ impl GeoTiffReader {
                 return Err(Error::Runtime("No tiles available in the geotiff".into()));
             }
 
-            // Cast away the maybe uninit - we will fill the entire buffer
-            let buffer = raster::utils::cast_away_uninit_mut(buffer);
+            if buffer.len() != overview.raster_size.cell_count() {
+                return Err(Error::InvalidArgument("Incorrect overview buffer length".into()));
+            }
+            let nodata = self.geo_ref().nodata().and_then(NumCast::from).unwrap_or(T::NODATA);
+            buffer.fill(MaybeUninit::new(nodata));
+            // SAFETY: fill initialized every pixel, including uncovered regions.
+            let buffer = unsafe { buffer.assume_init_mut() };
 
             match self.meta.data_layout {
                 ChunkDataLayout::Tiled(tile_size) => {
@@ -229,26 +250,21 @@ impl GeoTiffReader {
         extent: &crate::GeoReference,
         buffer: &mut [MaybeUninit<T>],
     ) -> Result<M> {
-        let nodata = MaybeUninit::new(self.geo_ref().nodata().and_then(NumCast::from).unwrap_or(T::NODATA));
-
+        if buffer.len() != extent.raster_size().cell_count() {
+            return Err(Error::InvalidArgument("Incorrect region buffer length".into()));
+        }
+        let nodata = self.geo_ref().nodata().and_then(NumCast::from).unwrap_or(T::NODATA);
         if let Some(overview) = self.meta.overviews.get(overview_index).cloned() {
+            if let ChunkDataLayout::Striped(rows) = self.meta.data_layout {
+                validate_strips(overview.raster_size, rows, overview.chunk_locations.len())?;
+            }
+            buffer.fill(MaybeUninit::new(nodata));
+            // SAFETY: fill initialized every pixel, including uncovered regions.
+            let buffer = unsafe { buffer.assume_init_mut() };
             if overview.chunk_locations.is_empty() {
-                buffer.fill(nodata);
                 return Ok(ArrayMetadata::with_geo_reference(extent.clone()));
             }
-
-            let intersection = intersect_georeference(&self.metadata().geo_reference, extent)?;
-            if intersection.dst_col_offset > 0
-                || intersection.dst_row_offset > 0
-                || intersection.cols + intersection.dst_col_offset < extent.columns().count()
-                || intersection.rows + intersection.dst_row_offset < extent.rows().count()
-            {
-                // The requested extent is partially outside the raster bounds, fill with nodata first
-                buffer.fill(nodata);
-            }
-
-            // Cast away the maybe uninit - we will fill the entire buffer
-            let buffer = raster::utils::cast_away_uninit_mut(buffer);
+            intersect_georeference(&self.metadata().geo_reference, extent)?;
             match self.meta.data_layout {
                 ChunkDataLayout::Tiled(tile_size) => {
                     let chunk_tiles = Self::calculate_chunk_tiles_for_extent(
@@ -493,8 +509,25 @@ mod strip_tests {
             let mut buffer = vec![MaybeUninit::new(255_u8); pixels.len()];
             reader.read_band_region_into_buffer::<u8, GeoReference>(FIRST_BAND, &region, &mut buffer)?;
             // SAFETY: Every element was initialized before the region read.
-            let actual: Vec<_> = buffer.into_iter().map(|value| unsafe { value.assume_init() }).collect();
+            let actual: Vec<_> = buffer.iter().map(|value| unsafe { value.assume_init() }).collect();
             assert_eq!(actual, pixels, "Region read, RowsPerStrip={rows_per_strip:?}");
+            assert!(
+                reader
+                    .read_band_region_into_buffer::<u8, GeoReference>(FIRST_BAND, &region, &mut buffer[1..])
+                    .is_err()
+            );
+            let last = reader.meta.overviews[0].chunk_locations.pop().unwrap();
+            assert!(reader.read_raster_as::<u8, GeoReference>().is_err());
+            assert!(
+                reader
+                    .read_band_region_into_buffer::<u8, GeoReference>(FIRST_BAND, &region, &mut buffer)
+                    .is_err()
+            );
+            reader.meta.overviews[0].chunk_locations.extend([last, last]);
+            assert!(reader.read_raster_as::<u8, GeoReference>().is_err());
+            reader.meta.overviews[0].chunk_locations.pop();
+            file.as_file().set_len(last.offset)?;
+            assert!(reader.read_raster_as::<u8, GeoReference>().is_err());
         }
         Ok(())
     }

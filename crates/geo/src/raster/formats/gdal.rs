@@ -182,17 +182,20 @@ impl RasterFormatDyn for GdalRasterIO {
         data_type: crate::ArrayDataType,
         data: &mut [std::mem::MaybeUninit<u8>],
     ) -> Result<GeoReference> {
+        if self.raster_size()?.cell_count().checked_mul(data_type.bytes() as usize) != Some(data.len()) {
+            return Err(Error::InvalidArgument("Incorrect GDAL band buffer length".into()));
+        }
         match data_type {
-            ArrayDataType::Uint8 => self.read_raster_band_as::<u8>(band, cast_uninit_byte_slice_mut(data)),
-            ArrayDataType::Uint16 => self.read_raster_band_as::<u16>(band, cast_uninit_byte_slice_mut(data)),
-            ArrayDataType::Uint32 => self.read_raster_band_as::<u32>(band, cast_uninit_byte_slice_mut(data)),
-            ArrayDataType::Uint64 => self.read_raster_band_as::<u64>(band, cast_uninit_byte_slice_mut(data)),
-            ArrayDataType::Int8 => self.read_raster_band_as::<i8>(band, cast_uninit_byte_slice_mut(data)),
-            ArrayDataType::Int16 => self.read_raster_band_as::<i16>(band, cast_uninit_byte_slice_mut(data)),
-            ArrayDataType::Int32 => self.read_raster_band_as::<i32>(band, cast_uninit_byte_slice_mut(data)),
-            ArrayDataType::Int64 => self.read_raster_band_as::<i64>(band, cast_uninit_byte_slice_mut(data)),
-            ArrayDataType::Float32 => self.read_raster_band_as::<f32>(band, cast_uninit_byte_slice_mut(data)),
-            ArrayDataType::Float64 => self.read_raster_band_as::<f64>(band, cast_uninit_byte_slice_mut(data)),
+            ArrayDataType::Uint8 => self.read_raster_band_as::<u8>(band, cast_uninit_byte_slice_mut(data)?),
+            ArrayDataType::Uint16 => self.read_raster_band_as::<u16>(band, cast_uninit_byte_slice_mut(data)?),
+            ArrayDataType::Uint32 => self.read_raster_band_as::<u32>(band, cast_uninit_byte_slice_mut(data)?),
+            ArrayDataType::Uint64 => self.read_raster_band_as::<u64>(band, cast_uninit_byte_slice_mut(data)?),
+            ArrayDataType::Int8 => self.read_raster_band_as::<i8>(band, cast_uninit_byte_slice_mut(data)?),
+            ArrayDataType::Int16 => self.read_raster_band_as::<i16>(band, cast_uninit_byte_slice_mut(data)?),
+            ArrayDataType::Int32 => self.read_raster_band_as::<i32>(band, cast_uninit_byte_slice_mut(data)?),
+            ArrayDataType::Int64 => self.read_raster_band_as::<i64>(band, cast_uninit_byte_slice_mut(data)?),
+            ArrayDataType::Float32 => self.read_raster_band_as::<f32>(band, cast_uninit_byte_slice_mut(data)?),
+            ArrayDataType::Float64 => self.read_raster_band_as::<f64>(band, cast_uninit_byte_slice_mut(data)?),
         }
     }
 
@@ -204,16 +207,16 @@ impl RasterFormatDyn for GdalRasterIO {
         data: &mut [MaybeUninit<u8>],
     ) -> Result<GeoReference> {
         match data_type {
-            ArrayDataType::Uint8 => self.read_raster_band_region_as::<u8>(band, region, cast_uninit_byte_slice_mut(data)),
-            ArrayDataType::Uint16 => self.read_raster_band_region_as::<u16>(band, region, cast_uninit_byte_slice_mut(data)),
-            ArrayDataType::Uint32 => self.read_raster_band_region_as::<u32>(band, region, cast_uninit_byte_slice_mut(data)),
-            ArrayDataType::Uint64 => self.read_raster_band_region_as::<u64>(band, region, cast_uninit_byte_slice_mut(data)),
-            ArrayDataType::Int8 => self.read_raster_band_region_as::<i8>(band, region, cast_uninit_byte_slice_mut(data)),
-            ArrayDataType::Int16 => self.read_raster_band_region_as::<i16>(band, region, cast_uninit_byte_slice_mut(data)),
-            ArrayDataType::Int32 => self.read_raster_band_region_as::<i32>(band, region, cast_uninit_byte_slice_mut(data)),
-            ArrayDataType::Int64 => self.read_raster_band_region_as::<i64>(band, region, cast_uninit_byte_slice_mut(data)),
-            ArrayDataType::Float32 => self.read_raster_band_region_as::<f32>(band, region, cast_uninit_byte_slice_mut(data)),
-            ArrayDataType::Float64 => self.read_raster_band_region_as::<f64>(band, region, cast_uninit_byte_slice_mut(data)),
+            ArrayDataType::Uint8 => self.read_raster_band_region_as::<u8>(band, region, cast_uninit_byte_slice_mut(data)?),
+            ArrayDataType::Uint16 => self.read_raster_band_region_as::<u16>(band, region, cast_uninit_byte_slice_mut(data)?),
+            ArrayDataType::Uint32 => self.read_raster_band_region_as::<u32>(band, region, cast_uninit_byte_slice_mut(data)?),
+            ArrayDataType::Uint64 => self.read_raster_band_region_as::<u64>(band, region, cast_uninit_byte_slice_mut(data)?),
+            ArrayDataType::Int8 => self.read_raster_band_region_as::<i8>(band, region, cast_uninit_byte_slice_mut(data)?),
+            ArrayDataType::Int16 => self.read_raster_band_region_as::<i16>(band, region, cast_uninit_byte_slice_mut(data)?),
+            ArrayDataType::Int32 => self.read_raster_band_region_as::<i32>(band, region, cast_uninit_byte_slice_mut(data)?),
+            ArrayDataType::Int64 => self.read_raster_band_region_as::<i64>(band, region, cast_uninit_byte_slice_mut(data)?),
+            ArrayDataType::Float32 => self.read_raster_band_region_as::<f32>(band, region, cast_uninit_byte_slice_mut(data)?),
+            ArrayDataType::Float64 => self.read_raster_band_region_as::<f64>(band, region, cast_uninit_byte_slice_mut(data)?),
         }
     }
 }

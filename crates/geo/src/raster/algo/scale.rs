@@ -137,11 +137,11 @@ pub mod simd {
                 type Meta = Meta;
 
                 fn scale(&self, input_range: Option<RangeInclusive<$src_type>>) -> Result<DenseArray<$dest_type, Meta>> {
-                    let mut output = inf::allocate::AlignedVecUnderConstruction::<$dest_type>::new(self.len());
-                    let raster_scale = self.scale_to_slice(input_range, unsafe { output.as_slice_mut() })?;
+                    let mut output = inf::allocate::aligned_vec_filled_with(<$dest_type>::default(), self.len());
+                    let raster_scale = self.scale_to_slice(input_range, &mut output)?;
                     let new_metadata = Meta::with_geo_reference(self.metadata().geo_reference().with_scale(raster_scale));
                     Ok(
-                        DenseArray::<$dest_type, Meta>::new(new_metadata, unsafe { output.assume_init() })
+                        DenseArray::<$dest_type, Meta>::new(new_metadata, output)
                             .expect("Size mismatch in scale operation"),
                     )
                 }

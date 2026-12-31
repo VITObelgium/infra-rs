@@ -24,7 +24,7 @@
 //! - `into_cast<TDest>()`: Casts raster values, reusing the buffer if the destination type is smaller or equal in size
 
 use crate::{Array, ArrayMetadata, ArrayNum, DenseArray, Error, Result};
-use inf::allocate::{AlignedVec, AlignedVecUnderConstruction, new_aligned_vec};
+use inf::allocate::{AlignedVec, aligned_vec_from_iter, new_aligned_vec};
 use num::NumCast;
 use std::alloc::{Allocator, Layout, handle_alloc_error};
 use std::any::TypeId;
@@ -64,10 +64,8 @@ pub trait Cast: Array {
 
 impl<T: ArrayNum, Meta: ArrayMetadata> Cast for DenseArray<T, Meta> {
     fn cast<TDest: ArrayNum>(&self) -> DenseArray<TDest, Meta> {
-        let mut output = AlignedVecUnderConstruction::<TDest>::new(self.len());
-        self.cast_to_slice(unsafe { output.as_slice_mut() })
-            .expect("Size mismatch in cast operation");
-        DenseArray::<TDest, Meta>::new(self.metadata().clone(), unsafe { output.assume_init() }).expect("Raster size bug")
+        let output = aligned_vec_from_iter(self.iter_opt().map(|value| value.and_then(NumCast::from).unwrap_or(TDest::NODATA)));
+        DenseArray::<TDest, Meta>::new(self.metadata().clone(), output).expect("Raster size bug")
     }
 
     fn cast_to_slice<TDest: ArrayNum>(&self, output: &mut [TDest]) -> Result<()> {

@@ -260,13 +260,7 @@ impl RasterIO {
                 .io
                 .read_band_into_byte_buffer(band_index, src_data_type, tmp_buf.as_uninit_slice_mut())?;
 
-            cast_to_buffer(
-                data_type,
-                src_data_type,
-                tmp_buf,
-                utils::cast_away_uninit_mut(buffer),
-                georef.nodata(),
-            );
+            cast_to_buffer(data_type, src_data_type, tmp_buf, buffer, georef.nodata())?;
 
             Ok(georef)
         }
@@ -295,13 +289,7 @@ impl RasterIO {
                 .io
                 .read_band_region_into_byte_buffer(band_index, bounds, src_data_type, tmp_buf.as_uninit_slice_mut())?;
 
-            cast_to_buffer(
-                data_type,
-                src_data_type,
-                tmp_buf,
-                utils::cast_away_uninit_mut(buffer),
-                georef.nodata(),
-            );
+            cast_to_buffer(data_type, src_data_type, tmp_buf, buffer, georef.nodata())?;
 
             Ok(georef)
         }
@@ -311,21 +299,23 @@ impl RasterIO {
 fn cast_to_buffer(
     data_type: ArrayDataType,
     src_data_type: ArrayDataType,
-    mut tmp_buf: AlignedVecUnderConstruction<u8>,
-    dst: &mut [u8],
+    tmp_buf: AlignedVecUnderConstruction<u8>,
+    dst: &mut [MaybeUninit<u8>],
     nodata: Option<f64>,
-) {
+) -> Result<()> {
+    // SAFETY: the native backend completed the entire read before conversion.
+    let tmp_buf = unsafe { tmp_buf.assume_init() };
     match src_data_type {
-        ArrayDataType::Uint8 => cast_into_byte_array(unsafe { tmp_buf.as_slice() }, data_type, dst, nodata),
-        ArrayDataType::Uint16 => cast_into_byte_array::<u16>(cast_slice(unsafe { tmp_buf.as_slice() }), data_type, dst, nodata),
-        ArrayDataType::Uint32 => cast_into_byte_array::<u32>(cast_slice(unsafe { tmp_buf.as_slice() }), data_type, dst, nodata),
-        ArrayDataType::Uint64 => cast_into_byte_array::<u64>(cast_slice(unsafe { tmp_buf.as_slice() }), data_type, dst, nodata),
-        ArrayDataType::Int8 => cast_into_byte_array::<i8>(cast_slice(unsafe { tmp_buf.as_slice() }), data_type, dst, nodata),
-        ArrayDataType::Int16 => cast_into_byte_array::<i16>(cast_slice(unsafe { tmp_buf.as_slice() }), data_type, dst, nodata),
-        ArrayDataType::Int32 => cast_into_byte_array::<i32>(cast_slice(unsafe { tmp_buf.as_slice() }), data_type, dst, nodata),
-        ArrayDataType::Int64 => cast_into_byte_array::<i64>(cast_slice(unsafe { tmp_buf.as_slice() }), data_type, dst, nodata),
-        ArrayDataType::Float32 => cast_into_byte_array::<f32>(cast_slice(unsafe { tmp_buf.as_slice() }), data_type, dst, nodata),
-        ArrayDataType::Float64 => cast_into_byte_array::<f64>(cast_slice(unsafe { tmp_buf.as_slice() }), data_type, dst, nodata),
+        ArrayDataType::Uint8 => cast_into_byte_array(&tmp_buf, data_type, dst, nodata),
+        ArrayDataType::Uint16 => cast_into_byte_array::<u16>(cast_slice(&tmp_buf), data_type, dst, nodata),
+        ArrayDataType::Uint32 => cast_into_byte_array::<u32>(cast_slice(&tmp_buf), data_type, dst, nodata),
+        ArrayDataType::Uint64 => cast_into_byte_array::<u64>(cast_slice(&tmp_buf), data_type, dst, nodata),
+        ArrayDataType::Int8 => cast_into_byte_array::<i8>(cast_slice(&tmp_buf), data_type, dst, nodata),
+        ArrayDataType::Int16 => cast_into_byte_array::<i16>(cast_slice(&tmp_buf), data_type, dst, nodata),
+        ArrayDataType::Int32 => cast_into_byte_array::<i32>(cast_slice(&tmp_buf), data_type, dst, nodata),
+        ArrayDataType::Int64 => cast_into_byte_array::<i64>(cast_slice(&tmp_buf), data_type, dst, nodata),
+        ArrayDataType::Float32 => cast_into_byte_array::<f32>(cast_slice(&tmp_buf), data_type, dst, nodata),
+        ArrayDataType::Float64 => cast_into_byte_array::<f64>(cast_slice(&tmp_buf), data_type, dst, nodata),
     }
 }
 
@@ -372,28 +362,37 @@ fn create_raster_impl_with_options(path: impl AsRef<Path>, options: &RasterOpenO
     create_raster_impl_with_options_for_format(path, options, provider)
 }
 
-fn cast_into_array<TSrc: ArrayNum, TDest: ArrayNum>(src: &[TSrc], dst: &mut [TDest], nodata: TDest) {
-    for (&value, dst_value) in src.iter().zip(dst) {
-        *dst_value = NumCast::from(value).unwrap_or(nodata);
+fn cast_into_array<TSrc: ArrayNum, TDest: ArrayNum>(src: &[TSrc], dst: &mut [MaybeUninit<TDest>], nodata: TDest) -> Result<()> {
+    if src.len() != dst.len() {
+        return Err(Error::InvalidArgument("Incorrect conversion buffer length".into()));
     }
+    for (&value, dst_value) in src.iter().zip(dst) {
+        dst_value.write(NumCast::from(value).unwrap_or(nodata));
+    }
+    Ok(())
 }
 
 fn nodata_for_data_type<T: ArrayNum>(nodata: Option<f64>) -> T {
     nodata.and_then(NumCast::from).unwrap_or(T::NODATA)
 }
 
-fn cast_into_byte_array<T: ArrayNum>(src: &[T], dst_data_type: ArrayDataType, dst: &mut [u8], nodata: Option<f64>) {
+fn cast_into_byte_array<T: ArrayNum>(
+    src: &[T],
+    dst_data_type: ArrayDataType,
+    dst: &mut [MaybeUninit<u8>],
+    nodata: Option<f64>,
+) -> Result<()> {
     match dst_data_type {
-        ArrayDataType::Uint8 => cast_into_array(src, bytemuck::cast_slice_mut::<_, u8>(dst), nodata_for_data_type(nodata)),
-        ArrayDataType::Uint16 => cast_into_array(src, bytemuck::cast_slice_mut::<_, u16>(dst), nodata_for_data_type(nodata)),
-        ArrayDataType::Uint32 => cast_into_array(src, bytemuck::cast_slice_mut::<_, u32>(dst), nodata_for_data_type(nodata)),
-        ArrayDataType::Uint64 => cast_into_array(src, bytemuck::cast_slice_mut::<_, u64>(dst), nodata_for_data_type(nodata)),
-        ArrayDataType::Int8 => cast_into_array(src, bytemuck::cast_slice_mut::<_, i8>(dst), nodata_for_data_type(nodata)),
-        ArrayDataType::Int16 => cast_into_array(src, bytemuck::cast_slice_mut::<_, i16>(dst), nodata_for_data_type(nodata)),
-        ArrayDataType::Int32 => cast_into_array(src, bytemuck::cast_slice_mut::<_, i32>(dst), nodata_for_data_type(nodata)),
-        ArrayDataType::Int64 => cast_into_array(src, bytemuck::cast_slice_mut::<_, i64>(dst), nodata_for_data_type(nodata)),
-        ArrayDataType::Float32 => cast_into_array(src, bytemuck::cast_slice_mut::<_, f32>(dst), nodata_for_data_type(nodata)),
-        ArrayDataType::Float64 => cast_into_array(src, bytemuck::cast_slice_mut::<_, f64>(dst), nodata_for_data_type(nodata)),
+        ArrayDataType::Uint8 => cast_into_array(src, utils::cast_uninit_byte_slice_mut::<u8>(dst)?, nodata_for_data_type(nodata)),
+        ArrayDataType::Uint16 => cast_into_array(src, utils::cast_uninit_byte_slice_mut::<u16>(dst)?, nodata_for_data_type(nodata)),
+        ArrayDataType::Uint32 => cast_into_array(src, utils::cast_uninit_byte_slice_mut::<u32>(dst)?, nodata_for_data_type(nodata)),
+        ArrayDataType::Uint64 => cast_into_array(src, utils::cast_uninit_byte_slice_mut::<u64>(dst)?, nodata_for_data_type(nodata)),
+        ArrayDataType::Int8 => cast_into_array(src, utils::cast_uninit_byte_slice_mut::<i8>(dst)?, nodata_for_data_type(nodata)),
+        ArrayDataType::Int16 => cast_into_array(src, utils::cast_uninit_byte_slice_mut::<i16>(dst)?, nodata_for_data_type(nodata)),
+        ArrayDataType::Int32 => cast_into_array(src, utils::cast_uninit_byte_slice_mut::<i32>(dst)?, nodata_for_data_type(nodata)),
+        ArrayDataType::Int64 => cast_into_array(src, utils::cast_uninit_byte_slice_mut::<i64>(dst)?, nodata_for_data_type(nodata)),
+        ArrayDataType::Float32 => cast_into_array(src, utils::cast_uninit_byte_slice_mut::<f32>(dst)?, nodata_for_data_type(nodata)),
+        ArrayDataType::Float64 => cast_into_array(src, utils::cast_uninit_byte_slice_mut::<f64>(dst)?, nodata_for_data_type(nodata)),
     }
 }
 
@@ -416,6 +415,16 @@ mod tests {
     use inf::allocate::AlignedVecUnderConstruction;
 
     use super::*;
+
+    #[test]
+    fn conversion_requires_exact_pixel_count() {
+        let mut dst = [MaybeUninit::<u16>::uninit(); 2];
+        assert!(cast_into_array(&[1u8], &mut dst, 0).is_err());
+        assert!(cast_into_array(&[1u8, 2, 3], &mut dst, 0).is_err());
+        cast_into_array(&[1u8, 2], &mut dst, 0).unwrap();
+        // SAFETY: the successful conversion wrote both pixels.
+        assert_eq!(unsafe { dst.assume_init_ref() }, &[1, 2]);
+    }
 
     #[cfg(any(feature = "gdal", all(feature = "terrio", feature = "proj4rs")))]
     #[test]
