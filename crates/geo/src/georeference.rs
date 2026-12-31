@@ -1,7 +1,7 @@
 use crate::{
     ArrayDataType, ArrayNum, Cell, Error, GeoTransform, LatLonBounds, Point, RasterScale, RasterSize, Rect, Result, Tile,
     array::{ArrayMetadata, Columns, Rows},
-    crs::{self, Epsg},
+    crs::Epsg,
     raster::{self},
     srs::{projection_from_epsg, projection_to_epsg, projection_to_geo_epsg},
 };
@@ -177,14 +177,14 @@ impl GeoReference {
     }
 
     pub fn from_tile(tile: &Tile, tile_size: usize, dpi_ratio: u8) -> Self {
-        let tile_size = tile_size * dpi_ratio as usize;
-        let raster_size = RasterSize::with_rows_cols(Rows(tile_size as i32), Columns(tile_size as i32));
-        let pixel_size = Tile::pixel_size_at_zoom_level(tile.z, tile_size as u32) / dpi_ratio as f64;
+        let bounds = tile.web_mercator_bounds();
+        let output_side = tile_size * dpi_ratio as usize;
+        let pixel_size = bounds.width() / output_side as f64;
 
         GeoReference::with_bottom_left_origin(
             "EPSG:3857",
-            raster_size,
-            crs::lat_lon_to_web_mercator(tile.bounds().southwest()),
+            RasterSize::square(output_side as i32),
+            bounds.bottom_left(),
             CellSize::square(pixel_size),
             Some(f64::NAN),
         )
@@ -703,6 +703,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tile_dpi_changes_resolution_without_changing_footprint() {
+        let tile = Tile { x: 264, y: 171, z: 9 };
+        let bounds = tile.web_mercator_bounds();
+        for (dpi, side) in [(1, 256), (2, 512)] {
+            let grid = GeoReference::from_tile(&tile, 256, dpi);
+            assert_eq!(grid.size(), RasterSize::square(side));
+            assert_eq!(grid.cell_size(), CellSize::square(bounds.width() / side as f64));
+            for (actual, expected) in [(grid.top_left(), bounds.top_left()), (grid.bottom_right(), bounds.bottom_right())] {
+                approx::assert_abs_diff_eq!(actual.x(), expected.x(), epsilon = 1e-8);
+                approx::assert_abs_diff_eq!(actual.y(), expected.y(), epsilon = 1e-8);
+            }
+        }
+    }
+
+    #[test]
     fn bounding_box_zero_origin() {
         let meta = GeoReference::with_bottom_left_origin(
             String::new(),
@@ -1011,6 +1026,7 @@ mod tests {
     #[test]
     #[cfg(any(feature = "gdal", feature = "proj4rs"))]
     fn warp_metadata() {
+        use crate::crs;
         use approx::assert_relative_eq;
 
         let meta = GeoReference::with_bottom_left_origin(

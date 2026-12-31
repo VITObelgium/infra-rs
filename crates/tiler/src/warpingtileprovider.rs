@@ -45,8 +45,7 @@ impl WarpingTileProvider {
             return Ok(None);
         }
 
-        let tile_size = (Tile::TILE_SIZE * dpi_ratio as u32) as usize;
-        let tile_meta = GeoReference::from_tile(&tile, tile_size, dpi_ratio);
+        let tile_meta = GeoReference::from_tile(&tile, Tile::TILE_SIZE as usize, dpi_ratio);
         let cell = tile_meta.point_to_cell(crs::lat_lon_to_web_mercator(coord));
 
         match raw_tile_data.cell_value(cell) {
@@ -387,6 +386,34 @@ mod tests {
         assert!(transparent_count > (raw_data.pixels().count() as f64 * 0.8) as usize);
         assert!(transparent_count < (raw_data.pixels().count() as f64 * 0.9) as usize);
 
+        Ok(())
+    }
+
+    #[test]
+    fn double_dpi_pixel_lookups_match_decoded_tile() -> Result<(), Error> {
+        let provider = WarpingTileProvider::new(&test_raster(), &TileProviderOptions::default())?;
+        let layer = provider.layers().remove(0);
+        let tile = Tile::for_coordinate(Coordinate::latlon(51.046575, 4.344067), layer.max_zoom);
+        let request = TileRequest {
+            tile,
+            dpi_ratio: 2,
+            tile_size: Tile::TILE_SIZE,
+            tile_format: TileFormat::RasterTile,
+        };
+        let data = provider.get_tile(layer.id, &request)?;
+        let decoded = DenseArray::<u8>::from_raster_tile_bytes(&data.data)?;
+        assert_eq!(decoded.rows(), Rows(512));
+        assert_eq!(decoded.columns(), Columns(512));
+
+        let bounds = tile.web_mercator_bounds();
+        let origin = bounds.top_left();
+        let step = bounds.width() / 512.0;
+        for (row, col) in [(0, 0), (0, 511), (256, 256), (511, 0), (511, 511)] {
+            let point = Point::new(origin.x() + (col as f64 + 0.5) * step, origin.y() - (row as f64 + 0.5) * step);
+            let value = provider.get_raster_value(layer.id, crs::web_mercator_to_lat_lon(point), request.dpi_ratio)?;
+            let expected = decoded.cell_value(Cell::from_row_col(row, col)).map(f32::from);
+            assert_eq!(value, expected, "row {row}, column {col}");
+        }
         Ok(())
     }
 
