@@ -27,6 +27,8 @@ mod mbtilestileprovider;
 #[cfg(any(feature = "gdal", feature = "terrio"))]
 mod rasterprocessing;
 #[cfg(any(feature = "gdal", feature = "terrio"))]
+mod requestlimits;
+#[cfg(any(feature = "gdal", feature = "terrio"))]
 #[cfg_attr(feature = "terrio", path = "warpingtileprovider_terrio.rs")]
 mod warpingtileprovider;
 

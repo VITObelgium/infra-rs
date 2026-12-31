@@ -208,7 +208,7 @@ impl WarpingTileProvider {
     }
 
     pub(crate) fn read_multiband_cog_tile_warped(path: &Path, req: &TileRequest, bands: Range<usize>) -> Result<Vec<DenseArray<f32>>> {
-        let size = scaled_tile_size(req.tile_size, req.dpi_ratio)?;
+        let size = crate::requestlimits::checked_side(req.tile, req.tile_size, req.dpi_ratio, bands.len(), size_of::<f32>())?;
         bands
             .map(|band| {
                 let warped = Self::warp_tile(path, band, Some(DataType::F32), req.tile, size)?;
@@ -227,7 +227,7 @@ impl WarpingTileProvider {
     }
 
     fn render(layer: &LayerMetadata, req: &TileRequest, legend: &Legend) -> Result<TileData> {
-        let size = scaled_tile_size(req.tile_size, req.dpi_ratio)?;
+        let size = crate::requestlimits::checked_side(req.tile, req.tile_size, req.dpi_ratio, 1, layer.data_type.bytes().into())?;
         if !(layer.min_zoom..=layer.max_zoom).contains(&req.tile.z()) {
             return Ok(TileData::default());
         }
@@ -262,15 +262,12 @@ impl WarpingTileProvider {
     }
 
     pub fn raster_pixel(layer: &LayerMetadata, coord: Coordinate, dpi_ratio: u8) -> Result<Option<f32>> {
-        let size = scaled_tile_size(Tile::TILE_SIZE, dpi_ratio)?;
-        if !coord.is_valid() {
-            return Err(Error::InvalidArgument(format!("Invalid coordinate: {coord}")));
-        }
+        let tile = crate::requestlimits::pixel_tile(coord, layer.max_zoom)?;
+        let size = crate::requestlimits::checked_side(tile, Tile::TILE_SIZE, dpi_ratio, 1, layer.data_type.bytes().into())?;
         let point = crs::lat_lon_to_web_mercator(coord);
         if !point.x().is_finite() || !point.y().is_finite() {
             return Ok(None);
         }
-        let tile = Tile::for_coordinate(coord, layer.max_zoom);
         let warped = Self::warp_tile(&layer.path, layer.band_nr.unwrap_or(1), None, tile, size)?;
         let inverse = GeoTransform::new(warped.geo_transform()).invert()?;
         let pixel = inverse.apply(point.x(), point.y());
@@ -324,18 +321,6 @@ impl TileProvider for WarpingTileProvider {
     fn get_tile_color_mapped(&self, id: LayerId, req: &ColorMappedTileRequest) -> Result<TileData> {
         Self::color_mapped_tile(self.layer_ref(id)?, req)
     }
-}
-
-fn scaled_tile_size(size: u32, dpi_ratio: u8) -> Result<usize> {
-    if !(1..10).contains(&dpi_ratio) {
-        return Err(Error::InvalidArgument(format!("Invalid dpi ratio {dpi_ratio}")));
-    }
-    // RasterTile headers store dimensions as u16.
-    size.checked_mul(u32::from(dpi_ratio))
-        .and_then(|size| u16::try_from(size).ok())
-        .filter(|&size| size > 0)
-        .map(usize::from)
-        .ok_or_else(|| Error::InvalidArgument(format!("Invalid tile size {size} at dpi ratio {dpi_ratio}")))
 }
 
 fn encode_tile<T: ArrayNum>(values: Vec<T>, size: i32, format: TileFormat, legend: &Legend) -> Result<TileData> {

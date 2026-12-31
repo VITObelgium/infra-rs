@@ -63,16 +63,14 @@ impl WarpingTileProvider {
         imageprocessing::encode_warped_tile(&raw_tile_data, req.tile_format, &Legend::default())
     }
 
-    fn verify_tile_dpi(dpi: u8) -> Result<()> {
-        if !(Range { start: 1, end: 10 }).contains(&dpi) {
-            return Err(crate::Error::InvalidArgument(format!("Invalid dpi ratio {dpi}")));
-        }
-
-        Ok(())
-    }
-
     pub fn tile(layer_meta: &LayerMetadata, tile_req: &TileRequest) -> Result<TileData> {
-        Self::verify_tile_dpi(tile_req.dpi_ratio)?;
+        crate::requestlimits::checked_side(
+            tile_req.tile,
+            tile_req.tile_size,
+            tile_req.dpi_ratio,
+            1,
+            layer_meta.data_type.bytes().into(),
+        )?;
 
         let tile = &tile_req.tile;
         if tile.z() < layer_meta.min_zoom || tile.z() > layer_meta.max_zoom {
@@ -95,7 +93,13 @@ impl WarpingTileProvider {
     }
 
     pub fn color_mapped_tile(layer_meta: &LayerMetadata, tile_req: &ColorMappedTileRequest) -> Result<TileData> {
-        Self::verify_tile_dpi(tile_req.dpi_ratio)?;
+        crate::requestlimits::checked_side(
+            tile_req.tile,
+            tile_req.tile_size,
+            tile_req.dpi_ratio,
+            1,
+            layer_meta.data_type.bytes().into(),
+        )?;
 
         let tile = &tile_req.tile;
         if tile.z() < layer_meta.min_zoom || tile.z() > layer_meta.max_zoom {
@@ -126,7 +130,7 @@ impl WarpingTileProvider {
         // pixel values will be queried
 
         let band_nr = meta.band_nr.unwrap_or(1);
-        let tile = Tile::for_coordinate(coord, meta.max_zoom);
+        let tile = crate::requestlimits::pixel_tile(coord, meta.max_zoom)?;
         match meta.data_type {
             ArrayDataType::Int8 => WarpingTileProvider::process_pixel_request::<i8>(meta, band_nr, tile, dpi_ratio, coord),
             ArrayDataType::Uint8 => WarpingTileProvider::process_pixel_request::<u8>(meta, band_nr, tile, dpi_ratio, coord),

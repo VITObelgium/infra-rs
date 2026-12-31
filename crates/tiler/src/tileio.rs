@@ -86,8 +86,8 @@ pub fn read_raster_tile<T: ArrayNum + GdalType>(
     dpi_ratio: u8,
     tile_size: u32,
 ) -> Result<DenseArray<T>> {
+    let scaled_size = crate::requestlimits::checked_side(tile, tile_size, dpi_ratio, 1, size_of::<T>())? as i32;
     let bounds = tile.web_mercator_bounds();
-    let scaled_size = (tile_size * dpi_ratio as u32) as i32;
     let src_ds = Dataset::open(raster_path)?;
     // Translate otherwise pads out-of-extent pixels with valid zero values.
     let nodata = src_ds
@@ -132,12 +132,8 @@ pub fn read_raster_tile_warped<T: ArrayNum + GdalType>(
     dpi_ratio: u8,
     tile_size: u32,
 ) -> Result<DenseArray<T>> {
+    let scaled_size = crate::requestlimits::checked_side(tile, tile_size, dpi_ratio, 1, size_of::<T>())? as i32;
     let bounds = tile.web_mercator_bounds();
-    let scaled_size = tile_size
-        .checked_mul(u32::from(dpi_ratio))
-        .and_then(|size| i32::try_from(size).ok())
-        .filter(|&size| size > 0)
-        .ok_or_else(|| Error::InvalidArgument("Invalid warped tile size".into()))?;
 
     let projection = SpatialReference::from_epsg(crs::epsg::WGS84_WEB_MERCATOR)?;
     let dest_extent = GeoReference::with_bottom_left_origin(
@@ -199,9 +195,9 @@ pub(crate) fn read_multiband_cog_tile_warped(
     req: &crate::TileRequest,
     bands: Range<usize>,
 ) -> Result<Vec<DenseArray<f32>>> {
+    let size = crate::requestlimits::checked_side(req.tile, req.tile_size, req.dpi_ratio, bands.len(), size_of::<f32>())?;
     let src = formats::gdal::open_dataset_read_only(path)?;
-    let size = req.tile_size as usize;
-    let mut dst = multiband_tile_destination(req, bands.len())?;
+    let mut dst = multiband_tile_destination(req.tile, size, bands.len())?;
     let mut options = vec![
         "-r".into(),
         "near".into(),
@@ -219,7 +215,7 @@ pub(crate) fn read_multiband_cog_tile_warped(
         .map(|band| {
             let buffer = dst.rasterband(band)?.read_as::<f32>((0, 0), (size, size), (size, size), None)?;
             let array = DenseArray::new_init_nodata(
-                RasterMetadata::sized_with_nodata(RasterSize::square(req.tile_size as i32), Some(f64::NAN)),
+                RasterMetadata::sized_with_nodata(RasterSize::square(size as i32), Some(f64::NAN)),
                 inf::allocate::aligned_vec_from_iter(buffer.into_shape_and_vec().1),
             )?;
             Ok(if array.contains_data() { array } else { DenseArray::empty() })
@@ -227,9 +223,8 @@ pub(crate) fn read_multiband_cog_tile_warped(
         .collect()
 }
 
-fn multiband_tile_destination(req: &crate::TileRequest, band_count: usize) -> Result<Dataset> {
-    let size = req.tile_size as usize;
-    let georef = GeoReference::from_tile(&req.tile, size, 1);
+fn multiband_tile_destination(tile: Tile, size: usize, band_count: usize) -> Result<Dataset> {
+    let georef = GeoReference::from_tile(&tile, size, 1);
     let mut dst = gdal::DriverManager::get_driver_by_name("MEM")?.create_with_band_type::<f32, _>("", size, size, band_count)?;
     dst.set_geo_transform(&georef.geo_transform().into())?;
     dst.set_projection(georef.projection())?;
@@ -289,8 +284,8 @@ where
 
     imageprocessing::raw_tile_to_png_color_mapped::<T>(
         raw_tile_data.as_slice(),
-        (req.tile_size * req.dpi_ratio as u32) as usize,
-        (req.tile_size * req.dpi_ratio as u32) as usize,
+        raw_tile_data.columns().0 as usize,
+        raw_tile_data.rows().0 as usize,
         Some(T::NODATA),
         req.legend,
     )

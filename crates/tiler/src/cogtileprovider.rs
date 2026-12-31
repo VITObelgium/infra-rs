@@ -99,6 +99,7 @@ impl CogTileProvider {
             return Err(Error::InvalidArgument("Invalid COG tile size requested".to_string()));
         }
 
+        crate::requestlimits::checked_side(*tile, tile_size, 1, 1, size_of::<T>())?;
         let band = Self::band_index(meta)?;
         Ok(Self::reader(meta)?
             .read_tile_data_as::<T>(tile, band, &mut std::fs::File::open(&meta.path)?)?
@@ -157,9 +158,8 @@ impl CogTileProvider {
         if req.tile_size != cog.cog_metadata().chunk_row_length() || req.dpi_ratio != 1 {
             return Err(Error::InvalidArgument("COG tiles require native tile size and DPI ratio 1".into()));
         }
-        if req.tile.z() < 0 {
-            return Err(Error::InvalidArgument("Tile zoom must be nonnegative".into()));
-        }
+        let sample_bytes = usize::from(cog.cog_metadata().data_type.bytes()).max(size_of::<f32>());
+        crate::requestlimits::checked_side(req.tile, req.tile_size, req.dpi_ratio, bands.len(), sample_bytes)?;
         Ok(())
     }
 
@@ -295,8 +295,10 @@ impl CogTileProvider {
         }
 
         let reader = Self::reader(meta)?;
-        let tile = Tile::for_coordinate(coord, meta.max_zoom);
-        let Some((x, y)) = tile.coordinate_pixel_offset(coord, reader.cog_metadata().chunk_row_length()) else {
+        let tile = crate::requestlimits::pixel_tile(coord, meta.max_zoom)?;
+        let side = reader.cog_metadata().chunk_row_length();
+        crate::requestlimits::checked_side(tile, side, dpi_ratio, 1, reader.cog_metadata().data_type.bytes().into())?;
+        let Some((x, y)) = tile.coordinate_pixel_offset(coord, side) else {
             return Ok(None);
         };
         let data = reader.read_tile_data(&tile, Self::band_index(meta)?, std::fs::File::open(&meta.path)?)?;
