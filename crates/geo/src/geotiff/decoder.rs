@@ -2,7 +2,7 @@ use std::io::{Read, Seek};
 
 use tiff::{
     decoder::{Decoder, ifd::Value},
-    tags::{Tag, Type},
+    tags::{ByteOrder, Tag, Type},
 };
 
 use crate::{
@@ -310,6 +310,10 @@ fn read_image_encoding<R: Read + Seek>(decoder: &mut Decoder<R>, raster_size: Ra
 }
 
 fn parse_cog_header<R: Read + Seek>(decoder: &mut Decoder<R>) -> Result<GeoTiffMetadata> {
+    // Raw chunk readers bypass the TIFF decoder's sample byte swapping.
+    if decoder.byte_order() != ByteOrder::native() {
+        return Err(Error::InvalidArgument("Non-native TIFF byte order is not supported".into()));
+    }
     let raster_size = read_raster_size(decoder)?;
     let encoding = read_image_encoding(decoder, raster_size, 0)?;
     let ImageEncoding {
@@ -431,6 +435,56 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn uint16_chunks_require_native_tiff_byte_order() -> Result<()> {
+        for order in [ByteOrder::LittleEndian, ByteOrder::BigEndian] {
+            // Classic TIFF with a one-pixel strip before the IFD and two DOUBLE arrays after it.
+            let le = order == ByteOrder::LittleEndian;
+            let short = |n: u16| if le { n.to_le_bytes() } else { n.to_be_bytes() };
+            let long = |n: u32| if le { n.to_le_bytes() } else { n.to_be_bytes() };
+            let inline = |n| {
+                let [a, b] = short(n);
+                [a, b, 0, 0]
+            };
+            let mut bytes = (if le { b"II" } else { b"MM" }).to_vec();
+            bytes.extend(short(42));
+            bytes.extend(long(10));
+            bytes.extend(short(0x0102));
+            let entries = [
+                (Tag::ImageWidth, Type::SHORT, 1, inline(1)),
+                (Tag::ImageLength, Type::SHORT, 1, inline(1)),
+                (Tag::BitsPerSample, Type::SHORT, 1, inline(16)),
+                (Tag::PhotometricInterpretation, Type::SHORT, 1, inline(1)),
+                (Tag::StripOffsets, Type::LONG, 1, long(8)),
+                (Tag::StripByteCounts, Type::LONG, 1, long(2)),
+                (Tag::ModelPixelScaleTag, Type::DOUBLE, 3, long(112)),
+                (Tag::ModelTiepointTag, Type::DOUBLE, 6, long(136)),
+            ];
+            bytes.extend(short(entries.len() as u16));
+            for (tag, kind, count, value) in entries {
+                bytes.extend(short(tag.to_u16()));
+                bytes.extend(short(kind.to_u16()));
+                bytes.extend(long(count));
+                bytes.extend(value);
+            }
+            bytes.extend(long(0));
+            for value in [1.0_f64, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] {
+                bytes.extend(if le { value.to_le_bytes() } else { value.to_be_bytes() });
+            }
+            let result = parse_geotiff_metadata(Cursor::new(&bytes));
+            if order != ByteOrder::native() {
+                assert!(matches!(result, Err(Error::InvalidArgument(message)) if message.contains("byte order")));
+                continue;
+            }
+            let metadata = result?;
+            assert_eq!(metadata.data_type, ArrayDataType::Uint16);
+            let mut pixels = [0_u16];
+            crate::geotiff::io::parse_chunk_data_into_buffer(1, None, None, None, &bytes[8..10], &mut pixels)?;
+            assert_eq!(pixels, [0x0102]);
+        }
+        Ok(())
+    }
 
     fn test_tiff(
         levels: usize,

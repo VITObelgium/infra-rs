@@ -221,6 +221,7 @@ pub fn read_chunk_data_into_buffer_cb<T: ArrayNum>(
     Ok(())
 }
 
+/// Decodes native-order samples. The input need not be aligned.
 pub fn parse_chunk_data_into_buffer<T: ArrayNum>(
     row_length: u32,
     nodata: Option<f64>,
@@ -269,7 +270,7 @@ pub fn parse_chunk_data_into_buffer<T: ArrayNum>(
                 )));
             }
 
-            decoded_chunk_data.copy_from_slice(bytemuck::cast_slice(chunk_data));
+            bytemuck::cast_slice_mut(decoded_chunk_data).copy_from_slice(chunk_data);
         }
     };
 
@@ -534,6 +535,17 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn parse_chunk_accepts_unaligned_uint16() -> Result<()> {
+        let mut storage = [0_u16; 2];
+        let bytes = &mut bytemuck::cast_slice_mut::<_, u8>(&mut storage)[1..3];
+        bytes.copy_from_slice(&0x0102_u16.to_ne_bytes());
+        let mut pixels = [0_u16];
+        parse_chunk_data_into_buffer(1, None, None, None, bytes, &mut pixels)?;
+        assert_eq!(pixels, [0x0102]);
+        Ok(())
+    }
 
     #[test]
     fn parse_chunk_accepts_a_single_uncompressed_byte() -> Result<()> {
