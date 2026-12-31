@@ -52,6 +52,45 @@ pub struct GeoTiffReader {
     tiff_file: File,
 }
 
+impl TiffOverview {
+    fn band_chunks(&self, meta: &GeoTiffMetadata, band: BandIndex) -> Result<&[TiffChunkLocation]> {
+        if meta.interleave == crate::geotiff::metadata::Interleave::Pixel {
+            return Err(Error::InvalidArgument("Pixel-interleaved GeoTIFF reads are unsupported".into()));
+        }
+        if band.get() > meta.band_count as usize {
+            return Err(Error::InvalidArgument(format!(
+                "Band {} exceeds band count {}",
+                band.get(),
+                meta.band_count
+            )));
+        }
+        let cols = self.raster_size.cols.count();
+        let rows = self.raster_size.rows.count();
+        let (width, height) = match meta.data_layout {
+            ChunkDataLayout::Tiled(n) => (n, n),
+            ChunkDataLayout::Striped(n) => (cols as u32, n),
+        };
+        if cols <= 0 || rows <= 0 || width == 0 || height == 0 {
+            return Err(Error::InvalidArgument("Invalid GeoTIFF raster or chunk dimensions".into()));
+        }
+        let across = (cols as usize).div_ceil(width as usize);
+        let down = (rows as usize).div_ceil(height as usize);
+        let per_band = across
+            .checked_mul(down)
+            .ok_or_else(|| Error::InvalidArgument("Chunk count overflow".into()))?;
+        if per_band.checked_mul(meta.band_count as usize) != Some(self.chunk_locations.len()) {
+            return Err(Error::InvalidArgument(format!(
+                "Expected {per_band} chunks per band for {} bands, got {}",
+                meta.band_count,
+                self.chunk_locations.len()
+            )));
+        }
+        // Both BAND and TILE store the offset table in band order, regardless of physical layout.
+        let start = (band.get() - 1) * per_band;
+        Ok(&self.chunk_locations[start..start + per_band])
+    }
+}
+
 impl GeoTiffReader {
     pub fn from_file(path: &Path) -> Result<Self> {
         Ok(GeoTiffReader {
@@ -102,30 +141,24 @@ impl GeoTiffReader {
     fn read_striped_raster_band_as<T: ArrayNum, M: ArrayMetadata>(
         &mut self,
         band_index: BandIndex,
-        chunks: &[TiffChunkLocation],
+        overview: &TiffOverview,
         rows_per_strip: u32,
     ) -> Result<DenseArray<T, M>> {
         let raster_size = self.meta.geo_reference.raster_size();
         let mut data = allocate::AlignedVecUnderConstruction::new(raster_size.cell_count());
         let georef =
-            self.read_striped_raster_band_into_buffer::<T, M>(band_index, chunks, rows_per_strip, unsafe { data.as_slice_mut() })?;
+            self.read_striped_raster_band_into_buffer::<T, M>(band_index, overview, rows_per_strip, unsafe { data.as_slice_mut() })?;
         DenseArray::new_init_nodata(georef, unsafe { data.assume_init() })
     }
 
     fn read_striped_raster_band_into_buffer<T: ArrayNum, M: ArrayMetadata>(
         &mut self,
         band_index: BandIndex,
-        chunks: &[TiffChunkLocation],
+        overview: &TiffOverview,
         rows_per_strip: u32,
         buffer: &mut [T],
     ) -> Result<M> {
-        if band_index.get() > 1 {
-            return Err(Error::Runtime(format!(
-                "Multiband GeoTIFF with striped layout not implemented. Requested band index: {}",
-                band_index.get()
-            )));
-        }
-
+        let chunks = overview.band_chunks(&self.meta, band_index)?;
         let geo_ref = self.meta.geo_reference.clone();
         let strip_size = geo_ref.columns().count() as usize * rows_per_strip as usize;
         for (stripe_offset, stripe_buf) in chunks.iter().zip(buffer.chunks_mut(strip_size)) {
@@ -165,7 +198,7 @@ impl GeoTiffReader {
                     return self.read_tiled_raster_band_as::<T, M>(&overview, band_index, tile_size);
                 }
                 ChunkDataLayout::Striped(rows_per_strip) => {
-                    return self.read_striped_raster_band_as::<T, M>(band_index, &overview.chunk_locations, rows_per_strip);
+                    return self.read_striped_raster_band_as::<T, M>(band_index, &overview, rows_per_strip);
                 }
             }
         }
@@ -212,7 +245,7 @@ impl GeoTiffReader {
                     );
                 }
                 ChunkDataLayout::Striped(rows_per_strip) => {
-                    return self.read_striped_raster_band_into_buffer(band_index, &overview.chunk_locations, rows_per_strip, buffer);
+                    return self.read_striped_raster_band_into_buffer(band_index, &overview, rows_per_strip, buffer);
                 }
             }
         }
@@ -242,12 +275,8 @@ impl GeoTiffReader {
     ) -> Result<M> {
         let nodata = MaybeUninit::new(meta.geo_reference.nodata().and_then(NumCast::from).unwrap_or(T::NODATA));
 
-        if let Some(overview) = meta.overviews.get(overview_index).cloned() {
-            if overview.chunk_locations.is_empty() {
-                buffer.fill(nodata);
-                return Ok(ArrayMetadata::with_geo_reference(extent.clone()));
-            }
-
+        if let Some(overview) = meta.overviews.get(overview_index) {
+            let chunks = overview.band_chunks(meta, band_index)?;
             let intersection = intersect_georeference(&meta.geo_reference, extent)?;
             if intersection.rows == 0 || intersection.cols == 0 {
                 buffer.fill(nodata);
@@ -266,14 +295,14 @@ impl GeoTiffReader {
             let buffer = raster::utils::cast_away_uninit_mut(buffer);
             match meta.data_layout {
                 ChunkDataLayout::Tiled(tile_size) => {
-                    let chunk_tiles =
-                        Self::calculate_chunk_tiles_for_extent(&overview, band_index, meta.band_count as usize, &intersection, tile_size)?;
+                    let chunk_tiles = Self::calculate_chunk_tiles_for_extent(chunks, overview.raster_size, &intersection, tile_size);
                     utils::merge_tile_chunks_into_buffer(meta, extent, tile_size, &chunk_tiles, reader, buffer)?;
                     return Ok(M::with_geo_reference(extent.clone()));
                 }
                 ChunkDataLayout::Striped(rows_per_strip) => {
                     let chunk_tiles = Self::calculate_chunk_strips_for_extent(
-                        &overview,
+                        chunks,
+                        overview.raster_size,
                         overview_index,
                         &meta.geo_reference,
                         &intersection,
@@ -281,7 +310,6 @@ impl GeoTiffReader {
                     )?;
                     utils::merge_strip_chunks_into_buffer(meta, extent, rows_per_strip, &chunk_tiles, reader, buffer)?;
                     return Ok(M::with_geo_reference(extent.clone()));
-                    //return self.read_striped_raster_into_buffer(&overview.chunk_locations, rows_per_strip, buffer);
                 }
             }
         }
@@ -324,16 +352,12 @@ impl GeoTiffReader {
     }
 
     fn calculate_chunk_tiles_for_extent(
-        overview: &TiffOverview,
-        band_index: BandIndex,
-        band_count: usize,
+        chunks: &[TiffChunkLocation],
+        size: RasterSize,
         window: &CutOut,
         block_size: u32,
-    ) -> Result<Vec<(TiffChunkLocation, CutOut)>> {
-        let tiles_wide = (overview.raster_size.cols.count() as u32).div_ceil(block_size) as usize;
-        let tiles_high = (overview.raster_size.rows.count() as u32).div_ceil(block_size) as usize;
-        assert_eq!(tiles_wide * tiles_high, overview.chunk_locations.len());
-        let chunks_per_band = overview.chunk_locations.len() / band_count;
+    ) -> Vec<(TiffChunkLocation, CutOut)> {
+        let tiles_wide = (size.cols.count() as u32).div_ceil(block_size) as usize;
         let mut tiles = Vec::new();
         for ty in Self::chunk_range(window.src_row_offset, window.rows, block_size) {
             let y = ty as i32 * block_size as i32;
@@ -349,16 +373,17 @@ impl GeoTiffReader {
                     cols: (window.src_col_offset + window.cols).min(x.saturating_add_unsigned(block_size)) - start_x,
                     rows: (window.src_row_offset + window.rows).min(y.saturating_add_unsigned(block_size)) - start_y,
                 };
-                let index = (band_index.get() - 1) * chunks_per_band + ty * tiles_wide + tx;
-                tiles.push((overview.chunk_locations[index], cut));
+                let index = ty * tiles_wide + tx;
+                tiles.push((chunks[index], cut));
             }
         }
-        Ok(tiles)
+        tiles
     }
 
     /// Calculates the chunks needed and their location in the cutout area
     fn calculate_chunk_strips_for_extent(
-        overview: &TiffOverview,
+        chunks: &[TiffChunkLocation],
+        size: RasterSize,
         overview_index: usize,        // index of the overview to use, 0 is full resolution
         geo_reference: &GeoReference, // georeference of the full cog image
         window: &CutOut,
@@ -369,16 +394,16 @@ impl GeoTiffReader {
         let cell_size = geo_reference.cell_size() / (overview_index as f64 + 1.0);
         let geo_ref_overview = utils::change_georef_cell_size(geo_reference, cell_size);
 
-        let number_of_strips = overview.chunk_locations.len();
+        let number_of_strips = chunks.len();
 
         for strip in Self::chunk_range(window.src_row_offset, window.rows, rows_per_strip) {
             let strip = strip as i32;
             let rows_per_strip = rows_per_strip as i32;
             let current_source_cell = Cell::from_row_col(strip * rows_per_strip, 0);
             // Calculate the actual height of this chunk (may be smaller at the edges)
-            let chunk_height = Rows(if current_source_cell.row + rows_per_strip > overview.raster_size.rows.count() {
+            let chunk_height = Rows(if current_source_cell.row + rows_per_strip > size.rows.count() {
                 debug_assert!(strip + 1 == number_of_strips as i32);
-                overview.raster_size.rows.count() - current_source_cell.row
+                size.rows.count() - current_source_cell.row
             } else {
                 rows_per_strip
             });
@@ -393,11 +418,7 @@ impl GeoTiffReader {
                 Option::<f64>::None,
             );
 
-            chunk_tiles.push((
-                overview.chunk_locations[strip as usize],
-                chunk_geo_ref,
-                strip == number_of_strips as i32 - 1,
-            ));
+            chunk_tiles.push((chunks[strip as usize], chunk_geo_ref, strip == number_of_strips as i32 - 1));
         }
 
         Ok(chunk_tiles)
@@ -454,6 +475,78 @@ mod region_tests {
                     .collect(),
             }],
         }
+    }
+
+    #[test]
+    fn second_band_window_matches_full_band_across_chunk_boundaries() -> Result<()> {
+        use crate::Array;
+        let band = BandIndex::new(2).unwrap();
+        for (layout, interleave) in [
+            (ChunkDataLayout::Tiled(2), Interleave::Band),
+            (ChunkDataLayout::Tiled(2), Interleave::Tile),
+            (ChunkDataLayout::Striped(2), Interleave::Band),
+        ] {
+            let mut meta = metadata(layout);
+            meta.band_count = 2;
+            meta.interleave = interleave;
+            let chunks = &mut meta.overviews[0].chunk_locations;
+            let count = chunks.len();
+            chunks.extend_from_within(..);
+            for (i, chunk) in chunks.iter_mut().enumerate() {
+                let physical = if interleave == Interleave::Tile {
+                    (i % count) * 2 + i / count
+                } else {
+                    i
+                };
+                chunk.offset = 1 + physical as u64 * chunk.size;
+            }
+            let mut data = vec![0; 33];
+            for (i, chunk) in chunks[count..].iter().enumerate() {
+                for j in 0..chunk.size as usize {
+                    data[chunk.offset as usize + j] = (1 + i * chunk.size as usize + j) as u8;
+                }
+            }
+            let file = tempfile::NamedTempFile::new()?;
+            std::fs::write(file.path(), &data)?;
+            let mut reader = GeoTiffReader {
+                meta,
+                tiff_file: File::open(file.path())?,
+            };
+            let mut buf = [MaybeUninit::new(0u8); 4];
+            reader.read_band_region_into_buffer::<u8, GeoReference>(band, &grid(1., 3., 2), &mut buf)?;
+            // SAFETY: The buffer was initialized before the read.
+            let actual = buf.map(|v| unsafe { v.assume_init() });
+            let full = reader.read_raster_band_as::<u8, GeoReference>(band)?;
+            assert_eq!(actual, [5, 6, 9, 10].map(|i| full.as_slice()[i]));
+            assert!(actual.iter().all(|v| *v != 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_band_layout_or_chunk_table_fails_before_io() {
+        let mut meta = metadata(ChunkDataLayout::Tiled(2));
+        let check = |meta: &GeoTiffMetadata, band| {
+            let mut reader = CountingReader(Cursor::new(vec![]), 0);
+            assert!(
+                GeoTiffReader::read_region::<u8, GeoReference>(
+                    meta,
+                    &mut reader,
+                    0,
+                    band,
+                    &grid(0., 4., 2),
+                    &mut [MaybeUninit::uninit(); 4]
+                )
+                .is_err()
+            );
+            assert_eq!(reader.1, 0);
+        };
+        check(&meta, BandIndex::new(2).unwrap());
+        meta.interleave = Interleave::Pixel;
+        check(&meta, FIRST_BAND);
+        meta.interleave = Interleave::Band;
+        meta.overviews[0].chunk_locations.pop();
+        check(&meta, FIRST_BAND);
     }
 
     #[test]

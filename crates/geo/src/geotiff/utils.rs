@@ -175,7 +175,7 @@ pub fn merge_strip_chunks_into_buffer<T: ArrayNum>(
 
         let cutout = intersect_georeference(chunk_geo_reference, geo_reference)?;
         let strip_length = if *final_strip_in_file {
-            (cutout.rows as usize) * cols_in_source_raster
+            chunk_geo_reference.rows().count() as usize * cols_in_source_raster
         } else {
             strip_buffer.len()
         };
